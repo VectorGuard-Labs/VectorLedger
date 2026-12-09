@@ -87,7 +87,7 @@ VectorLedger makes tampering **cryptographically detectable**:
 ### Developer Experience
 
 - **PostgreSQL wire protocol** compatibility (port 5432) — connect with psql, DBeaver, any PG driver
-- **MCP server** — AI assistants (Claude Desktop, Cursor, Kiro) can query and write to the ledger directly
+- **MCP server** — AI assistants (Claude Desktop, Cursor, Kiro, OpenCode) can query and write to the ledger directly
 - **Natural-language queries** via `vledger sql --ask` (requires `OPENAI_API_KEY`)
 - **Client SDKs** for Go, Python, and TypeScript
 - **15 MCP tools** including 5 financial reasoning tools
@@ -536,7 +536,7 @@ fmt.Println(result.Proof.RootHex)
 
 ## MCP Server
 
-VectorLedger ships a [Model Context Protocol](https://modelcontextprotocol.io) server that lets AI assistants (Claude Desktop, Cursor, Kiro, and any other MCP-capable client) query and write to the ledger directly — no SQL required.
+VectorLedger ships a [Model Context Protocol](https://modelcontextprotocol.io) server that lets AI assistants (Claude Desktop, Cursor, Kiro, OpenCode, and any other MCP-capable client) query and write to the ledger directly — no SQL required.
 
 Requires **AgenticAI** license feature (Starter, Growth, or Enterprise tier).
 

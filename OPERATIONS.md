@@ -1674,6 +1674,48 @@ Kiro reads this file automatically when the workspace is opened. No restart requ
 
 ---
 
+#### OpenCode
+
+**Config file:** `opencode.json` in the project root (project-level) **or** `~/.config/opencode/opencode.json` (global, applies to every project).
+
+The project-level file is recommended — it travels with the repo and is scoped to this project only.
+
+**Step 1 — Create `opencode.json` in the project root:**
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "vledger": {
+        "type": "remote",
+        "url": "http://127.0.0.1:3000/sse"
+      }
+    }
+  }
+}
+```
+
+OpenCode V2 uses `mcp.servers` with `type: "remote"`. Do not copy the bare `mcpServers` block used by Kiro/Claude — OpenCode does not read that shape.
+
+The VectorLedger MCP server has no OAuth or header authentication — it is a plain HTTP endpoint. If OpenCode prompts for authentication, set `"oauth": false` on the `vledger` entry.
+
+**Step 2 — Verify OpenCode picks it up:**
+
+```bash
+# In the project directory
+opencode mcp list
+```
+
+You should see `✓ vledger connected`. In an OpenCode session, run `/mcps` to view the connection and its tools.
+
+**Notes:**
+- OpenCode V2 connects over HTTP with a Streamable-HTTP-style `POST` to the configured URL and does **not** fall back to the legacy `GET /sse` handshake for SSE-only servers. VectorLedger works because it also accepts JSON-RPC `POST` on `/sse` (the same path that supports Kiro V3). If that route is ever removed, OpenCode will stop connecting.
+- Tool names are prefixed with the server name, e.g. `vledger_verify_chain`. Under OpenCode's default Code Mode, tools are grouped under `tools.vledger.*`.
+- The `instructions` field returned by the server's `initialize` response is added to OpenCode's system prompt automatically, so the financial-domain guidance in `AGENT_SYSTEM_PROMPT` applies without extra configuration.
+
+---
+
 #### Claude Code
 
 **Config file:** `.mcp.json` in the project root (project-level) **or** `~/.claude.json` (user-level, under the `mcpServers` key for a specific project path).
@@ -2962,7 +3004,7 @@ Tell the bank: *"VectorLedger now exposes 15 tools over the Model Context Protoc
 
 ### Step 8 — Connect the AI Agent
 
-Add VectorLedger to your AI client (Kiro, Claude Desktop, or Cursor):
+Add VectorLedger to your AI client (Kiro, Claude Desktop, OpenCode, or Cursor):
 
 ```json
 {
