@@ -4,7 +4,7 @@
 
 VectorLedger is a purpose-built, append-only financial ledger written entirely in Rust. Every journal entry is linked by a tamper-evident BLAKE3 hash chain, every page of data is encrypted at rest with AES-256-GCM, and every query result can carry a cryptographic Merkle proof proving the returned data has not been modified since it was written. Historical tampering is **cryptographically detectable** — any modification to a past record invalidates every hash in the chain from that point forward.
 
-Built by [VectorGuard Labs](https://vectorguardlabs.com) · **Version 1.9.0** · License: BUSL-1.1
+Built by [VectorGuard Labs](https://vectorguardlabs.com) · **Version 1.9.5** · License: BUSL-1.1
 
 ---
 
@@ -176,16 +176,16 @@ irm https://raw.githubusercontent.com/VectorGuard-Labs/VectorLedger/main/install
 
 ### Option 2 — Download a release binary
 
-Pre-built binaries for v1.9.0 are available on the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v1.9.0):
+Pre-built binaries for v1.9.5 are available on the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v1.9.5):
 
 | Platform | Filename | wget |
 |---|---|---|
-| Linux x86_64 (glibc) | `vledger-v1.9.0-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.0/vledger-v1.9.0-linux-x86_64.tar.gz` |
-| Linux x86_64 **musl** (fully static) | `vledger-v1.9.0-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.0/vledger-v1.9.0-linux-x86_64-musl.tar.gz` |
-| Linux ARM64 (glibc) | `vledger-v1.9.0-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.0/vledger-v1.9.0-linux-aarch64.tar.gz` |
-| Linux ARM64 **musl** (fully static) | `vledger-v1.9.0-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.0/vledger-v1.9.0-linux-aarch64-musl.tar.gz` |
-| macOS x86_64 | `vledger-v1.9.0-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.0/vledger-v1.9.0-macos-x86_64.tar.gz` |
-| macOS ARM64 (Apple Silicon) | `vledger-v1.9.0-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.0/vledger-v1.9.0-macos-aarch64.tar.gz` |
+| Linux x86_64 (glibc) | `vledger-v1.9.5-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-linux-x86_64.tar.gz` |
+| Linux x86_64 **musl** (fully static) | `vledger-v1.9.5-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-linux-x86_64-musl.tar.gz` |
+| Linux ARM64 (glibc) | `vledger-v1.9.5-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-linux-aarch64.tar.gz` |
+| Linux ARM64 **musl** (fully static) | `vledger-v1.9.5-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-linux-aarch64-musl.tar.gz` |
+| macOS x86_64 | `vledger-v1.9.5-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-macos-x86_64.tar.gz` |
+| macOS ARM64 (Apple Silicon) | `vledger-v1.9.5-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-macos-aarch64.tar.gz` |
 
 > **musl builds** (`*-musl`) are fully statically linked — no glibc dependency. Use them for Alpine Linux, distroless containers, or any system with an older or non-standard libc.
 
@@ -193,15 +193,15 @@ Each release is accompanied by a checksums file and a CycloneDX SBOM. Verify bef
 
 ```bash
 # Verify SHA-256 checksum
-sha256sum -c vledger-v1.9.0-checksums.txt
+sha256sum -c vledger-v1.9.5-checksums.txt
 
 # Verify cosign signature (keyless OIDC)
 cosign verify-blob \
-  --certificate vledger-v1.9.0-checksums.txt.sig.pem \
-  --signature   vledger-v1.9.0-checksums.txt.sig \
-  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v1.9.0" \
+  --certificate vledger-v1.9.5-checksums.txt.sig.pem \
+  --signature   vledger-v1.9.5-checksums.txt.sig \
+  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v1.9.5" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  vledger-v1.9.0-checksums.txt
+  vledger-v1.9.5-checksums.txt
 ```
 
 ### Option 3 — Build from source
@@ -570,7 +570,7 @@ vledger-mcp \
 
 ```bash
 curl http://127.0.0.1:3000/health
-# {"ok":true,"service":"vledger-mcp","version":"1.9.0","tools":15,
+# {"ok":true,"service":"vledger-mcp","version":"1.9.5","tools":15,
 #  "agent_queries_used":3,"agent_queries_limit":100,"agent_queries_remaining":97}
 ```
 
@@ -829,6 +829,14 @@ vledger-bench \
 ---
 
 ## Changelog
+
+### v1.9.5
+
+- **License automation:** `vledger start --pgwire` and `vledger mcp` now poll the signed license every five seconds and start or stop paid listeners automatically. Metadata-only renewals do not restart listeners.
+- **Secure license delivery:** added `vledger license install` and `vledger license sync`, with signature/expiry verification, atomic installation, HTTPS enforcement, and token-file support.
+- **Deployment:** added systemd units and an hourly license-sync timer under `deploy/systemd/`.
+- **AgenticAI:** Starter, Growth, and Enterprise licenses now include `agentic_ai` for MCP and natural-language queries.
+- **Replication:** entitlement remains startup-gated; restart the service after a subscription change that adds or removes replication.
 
 ### v1.9.0
 
