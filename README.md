@@ -4,7 +4,7 @@
 
 VectorLedger is a purpose-built, append-only financial ledger written entirely in Rust. Every journal entry is linked by a tamper-evident BLAKE3 hash chain, every page of data is encrypted at rest with AES-256-GCM, and every query result can carry a cryptographic Merkle proof proving the returned data has not been modified since it was written. Historical tampering is **cryptographically detectable** — any modification to a past record invalidates every hash in the chain from that point forward.
 
-Built by [VectorGuard Labs](https://vectorguardlabs.com) · **Version 1.8.5** · License: BUSL-1.1
+Built by [VectorGuard Labs](https://vectorguardlabs.com) · **Version 1.9.5** · License: BUSL-1.1
 
 ---
 
@@ -87,7 +87,7 @@ VectorLedger makes tampering **cryptographically detectable**:
 ### Developer Experience
 
 - **PostgreSQL wire protocol** compatibility (port 5432) — connect with psql, DBeaver, any PG driver
-- **MCP server** — AI assistants (Claude Desktop, Cursor, Kiro) can query and write to the ledger directly
+- **MCP server** — AI assistants (Claude Desktop, Cursor, Kiro, OpenCode) can query and write to the ledger directly
 - **Natural-language queries** via `vledger sql --ask` (requires `OPENAI_API_KEY`)
 - **Client SDKs** for Go, Python, and TypeScript
 - **15 MCP tools** including 5 financial reasoning tools
@@ -176,16 +176,16 @@ irm https://raw.githubusercontent.com/VectorGuard-Labs/VectorLedger/main/install
 
 ### Option 2 — Download a release binary
 
-Pre-built binaries for v1.8.5 are available on the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v1.8.5):
+Pre-built binaries for v1.9.5 are available on the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v1.9.5):
 
 | Platform | Filename | wget |
 |---|---|---|
-| Linux x86_64 (glibc) | `vledger-v1.8.5-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.8.5/vledger-v1.8.5-linux-x86_64.tar.gz` |
-| Linux x86_64 **musl** (fully static) | `vledger-v1.8.5-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.8.5/vledger-v1.8.5-linux-x86_64-musl.tar.gz` |
-| Linux ARM64 (glibc) | `vledger-v1.8.5-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.8.5/vledger-v1.8.5-linux-aarch64.tar.gz` |
-| Linux ARM64 **musl** (fully static) | `vledger-v1.8.5-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.8.5/vledger-v1.8.5-linux-aarch64-musl.tar.gz` |
-| macOS x86_64 | `vledger-v1.8.5-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.8.5/vledger-v1.8.5-macos-x86_64.tar.gz` |
-| macOS ARM64 (Apple Silicon) | `vledger-v1.8.5-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.8.5/vledger-v1.8.5-macos-aarch64.tar.gz` |
+| Linux x86_64 (glibc) | `vledger-v1.9.5-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-linux-x86_64.tar.gz` |
+| Linux x86_64 **musl** (fully static) | `vledger-v1.9.5-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-linux-x86_64-musl.tar.gz` |
+| Linux ARM64 (glibc) | `vledger-v1.9.5-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-linux-aarch64.tar.gz` |
+| Linux ARM64 **musl** (fully static) | `vledger-v1.9.5-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-linux-aarch64-musl.tar.gz` |
+| macOS x86_64 | `vledger-v1.9.5-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-macos-x86_64.tar.gz` |
+| macOS ARM64 (Apple Silicon) | `vledger-v1.9.5-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-macos-aarch64.tar.gz` |
 
 > **musl builds** (`*-musl`) are fully statically linked — no glibc dependency. Use them for Alpine Linux, distroless containers, or any system with an older or non-standard libc.
 
@@ -193,15 +193,15 @@ Each release is accompanied by a checksums file and a CycloneDX SBOM. Verify bef
 
 ```bash
 # Verify SHA-256 checksum
-sha256sum -c vledger-v1.8.5-checksums.txt
+sha256sum -c vledger-v1.9.5-checksums.txt
 
 # Verify cosign signature (keyless OIDC)
 cosign verify-blob \
-  --certificate vledger-v1.8.5-checksums.txt.sig.pem \
-  --signature   vledger-v1.8.5-checksums.txt.sig \
-  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v1.8.5" \
+  --certificate vledger-v1.9.5-checksums.txt.sig.pem \
+  --signature   vledger-v1.9.5-checksums.txt.sig \
+  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v1.9.5" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  vledger-v1.8.5-checksums.txt
+  vledger-v1.9.5-checksums.txt
 ```
 
 ### Option 3 — Build from source
@@ -343,6 +343,8 @@ INSERT INTO accounts (code, name, account_type, currency, domain)
 ### Not Supported
 
 `UPDATE`, `DELETE`, `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `ALTER TABLE`, `pg_catalog.*`, `information_schema.*`
+
+Multi-row `INSERT ... VALUES (...), (...)` is refused with an error: send one row per statement. (Before 1.8.6 such a statement posted only the first row and silently discarded the rest.)
 
 ### Important Notes
 
@@ -534,7 +536,7 @@ fmt.Println(result.Proof.RootHex)
 
 ## MCP Server
 
-VectorLedger ships a [Model Context Protocol](https://modelcontextprotocol.io) server that lets AI assistants (Claude Desktop, Cursor, Kiro, and any other MCP-capable client) query and write to the ledger directly — no SQL required.
+VectorLedger ships a [Model Context Protocol](https://modelcontextprotocol.io) server that lets AI assistants (Claude Desktop, Cursor, Kiro, OpenCode, and any other MCP-capable client) query and write to the ledger directly — no SQL required.
 
 Requires **AgenticAI** license feature (Starter, Growth, or Enterprise tier).
 
@@ -568,7 +570,7 @@ vledger-mcp \
 
 ```bash
 curl http://127.0.0.1:3000/health
-# {"ok":true,"service":"vledger-mcp","version":"1.8.5","tools":15,
+# {"ok":true,"service":"vledger-mcp","version":"1.9.5","tools":15,
 #  "agent_queries_used":3,"agent_queries_limit":100,"agent_queries_remaining":97}
 ```
 
@@ -762,7 +764,7 @@ NOTICE:  Merkle root: 5a8b9ce38e7e95d66070c74d889fbe1811d9a19e459889839fc2384780
 
 ## Licensing Tiers
 
-License files (`license.json`) are Ed25519-signed by VectorGuard Labs and verified against the public key baked into the binary. The server checks the license at startup and at UTC midnight daily.
+License files (`license.json`) are Ed25519-signed by VectorGuard Labs and verified against the public key baked into the binary. Running processes re-check the file every five seconds. Installing a signed license activates pgwire and MCP automatically; renewals with unchanged entitlements do not restart listeners.
 
 | Tier | Features | Price |
 |---|---|---|
@@ -773,7 +775,14 @@ License files (`license.json`) are Ed25519-signed by VectorGuard Labs and verifi
 
 Contact `pavon@vectorguardlabs.com` to purchase or renew a license.
 
-**If a license lapses or is cancelled,** the server falls back to the Free tier at the next UTC midnight. Your data is never locked: the ledger stays readable and writable, and `vledger export`, `backup`, `restore`, `verify`, and `audit-package` keep working. Only paid features turn off (pgwire, replication, MCP/AI, compliance reports, HSM setup, and audit-log export beyond 30 days). To leave VectorLedger entirely, see [DECOMMISSION.md](./DECOMMISSION.md).
+**If a license lapses or is cancelled,** running processes fall back to the Free tier within five seconds. Your data is never locked: the ledger stays readable and writable, and `vledger export`, `backup`, `restore`, `verify`, and `audit-package` keep working. Pgwire and MCP listeners stop automatically. Replication is initialized at startup and stops or starts on the next service restart. Compliance reports and HSM setup are gated when invoked, and audit-log export falls back to 30 days. To leave VectorLedger entirely, see [DECOMMISSION.md](./DECOMMISSION.md).
+
+For unattended upgrades, install a signed license (activating listeners without a restart) or pull it from the billing server:
+```bash
+vledger license install /path/to/license.json --data-dir ./vledger-data
+vledger license sync --data-dir ./vledger-data
+```
+See [OPERATIONS.md](./OPERATIONS.md) for systemd units and the hourly sync timer.
 
 Check your current license:
 ```bash
@@ -820,6 +829,19 @@ vledger-bench \
 ---
 
 ## Changelog
+
+### v1.9.5
+
+- **License automation:** `vledger start --pgwire` and `vledger mcp` now poll the signed license every five seconds and start or stop paid listeners automatically. Metadata-only renewals do not restart listeners.
+- **Secure license delivery:** added `vledger license install` and `vledger license sync`, with signature/expiry verification, atomic installation, HTTPS enforcement, and token-file support.
+- **Deployment:** added systemd units and an hourly license-sync timer under `deploy/systemd/`.
+- **AgenticAI:** Starter, Growth, and Enterprise licenses now include `agentic_ai` for MCP and natural-language queries.
+- **Replication:** entitlement remains startup-gated; restart the service after a subscription change that adds or removes replication.
+
+### v1.9.0
+
+- **SQL — multi-row `INSERT` is now refused:** the SQL parser previously accepted a multi-row `INSERT INTO ... VALUES (...), (...)` but silently stored only the first row while reporting success. Multi-row inserts are now rejected with a clear error. Use one `INSERT` per entry, or `vledger ingest` for bulk loads.
+- **OpenCode support:** added a project-level `opencode.json` so OpenCode connects to the VectorLedger MCP server. Documented setup in OPERATIONS.md alongside Kiro, Claude Code, Codex, Cursor, and Grok.
 
 ### v1.8.5
 

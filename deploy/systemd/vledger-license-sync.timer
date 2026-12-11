@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodically synchronize the VectorLedger signed license
+Documentation=file:///opt/vledger/OPERATIONS.md
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5m
+Persistent=true
+Unit=vledger-license-sync.service
+
+[Install]
+WantedBy=timers.target

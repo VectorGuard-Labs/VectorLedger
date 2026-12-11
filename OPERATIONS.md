@@ -104,29 +104,29 @@ irm https://raw.githubusercontent.com/VectorGuard-Labs/VectorLedger/main/install
 
 ### Install from Release Binary
 
-Download from the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v1.8.5):
+Download from the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v1.9.5):
 
 | Platform | Filename | wget |
 |---|---|---|
-| Linux x86_64 (glibc) | `vledger-v1.8.5-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.8.5/vledger-v1.8.5-linux-x86_64.tar.gz` |
-| Linux x86_64 **musl** (fully static) | `vledger-v1.8.5-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.8.5/vledger-v1.8.5-linux-x86_64-musl.tar.gz` |
-| Linux ARM64 (glibc) | `vledger-v1.8.5-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.8.5/vledger-v1.8.5-linux-aarch64.tar.gz` |
-| Linux ARM64 **musl** (fully static) | `vledger-v1.8.5-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.8.5/vledger-v1.8.5-linux-aarch64-musl.tar.gz` |
-| macOS x86_64 | `vledger-v1.8.5-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.8.5/vledger-v1.8.5-macos-x86_64.tar.gz` |
-| macOS ARM64 (Apple Silicon) | `vledger-v1.8.5-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.8.5/vledger-v1.8.5-macos-aarch64.tar.gz` |
+| Linux x86_64 (glibc) | `vledger-v1.9.5-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-linux-x86_64.tar.gz` |
+| Linux x86_64 **musl** (fully static) | `vledger-v1.9.5-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-linux-x86_64-musl.tar.gz` |
+| Linux ARM64 (glibc) | `vledger-v1.9.5-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-linux-aarch64.tar.gz` |
+| Linux ARM64 **musl** (fully static) | `vledger-v1.9.5-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-linux-aarch64-musl.tar.gz` |
+| macOS x86_64 | `vledger-v1.9.5-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-macos-x86_64.tar.gz` |
+| macOS ARM64 (Apple Silicon) | `vledger-v1.9.5-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-macos-aarch64.tar.gz` |
 
 > **musl builds:** The `*-musl` binaries are fully statically linked — they have no dependency on glibc and run on any Linux distribution, including Alpine, distroless containers, and systems with older glibc versions. Use them for containerised deployments.
 
 **Verify before deploying:**
 ```bash
-sha256sum -c vledger-v1.8.5-checksums.txt
+sha256sum -c vledger-v1.9.5-checksums.txt
 
 cosign verify-blob \
-  --certificate vledger-v1.8.5-checksums.txt.sig.pem \
-  --signature   vledger-v1.8.5-checksums.txt.sig \
-  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v1.8.5" \
+  --certificate vledger-v1.9.5-checksums.txt.sig.pem \
+  --signature   vledger-v1.9.5-checksums.txt.sig \
+  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v1.9.5" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  vledger-v1.8.5-checksums.txt
+  vledger-v1.9.5-checksums.txt
 ```
 
 ### Build from Source
@@ -389,7 +389,10 @@ Place in the data directory to activate replication.
 }
 ```
 
-Checked at startup and at UTC midnight daily via a background watcher. Downgrade/expiry takes effect at the next midnight tick without a restart.
+Running `vledger start` and `vledger mcp` processes re-read and re-verify this
+file every five seconds. Pgwire and MCP entitlement changes take effect without
+a restart. A renewal with identical entitlements updates the active snapshot
+without restarting listeners. Replication is initialized at service startup.
 
 ### `catalog/retention_policy.json`
 
@@ -505,7 +508,7 @@ vledger init --data-dir ./vledger-data --key-source file
 
 ### `vledger start`
 
-Start the TLS 1.3 server. Also starts: daily license watcher, hourly background `VERIFY_CHAIN`, WAL replication shipper (if `replication.json` present).
+Start the TLS 1.3 server. Also starts the live license monitor, hourly background `VERIFY_CHAIN`, and a WAL replication shipper when `replication.json` is present and replication is licensed at startup. Replication is initialized once at startup; restart the service after a replication entitlement change.
 
 ```bash
 vledger start \
@@ -962,11 +965,28 @@ All `user` subcommands accept `--ca-cert <PATH>` for non-loopback TLS when opera
 
 ### `vledger license`
 
-Show active license tier, features, and expiry date.
+Show active license tier, features, and expiry date. Install a signed file or
+pull the current license from the VectorGuard license server.
 
 ```bash
 vledger license --data-dir /var/lib/vledger/data
+
+# Verify and atomically install a downloaded signed license.
+vledger license install /path/to/license.json \
+  --data-dir /var/lib/vledger/data
+
+# Pull from the license server. HTTPS is required except loopback HTTP.
+# Prefer --token-file or VLEDGER_LICENSE_TOKEN over --token so the token is
+# not exposed in shell history or process command lines.
+vledger license sync \
+  --server https://licenses.vectorguardlabs.com \
+  --token-file /etc/vledger/license-token \
+  --data-dir /var/lib/vledger/data
 ```
+
+`license sync` reads `VLEDGER_LICENSE_URL` and `VLEDGER_LICENSE_TOKEN` when
+the corresponding flags are omitted. The signed file is fully verified
+(signature and expiry) before it atomically replaces `license.json`.
 
 ---
 
@@ -1212,7 +1232,7 @@ vledger sql --server 127.0.0.1:5433 --username admin \
 
 ```bash
 curl http://127.0.0.1:3000/health
-# {"ok":true,"service":"vledger-mcp","version":"1.8.5","tools":15,...}
+# {"ok":true,"service":"vledger-mcp","version":"1.9.5","tools":15,...}
 ```
 
 ### Prometheus Metrics
@@ -1674,6 +1694,48 @@ Kiro reads this file automatically when the workspace is opened. No restart requ
 
 ---
 
+#### OpenCode
+
+**Config file:** `opencode.json` in the project root (project-level) **or** `~/.config/opencode/opencode.json` (global, applies to every project).
+
+The project-level file is recommended — it travels with the repo and is scoped to this project only.
+
+**Step 1 — Create `opencode.json` in the project root:**
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "vledger": {
+        "type": "remote",
+        "url": "http://127.0.0.1:3000/sse"
+      }
+    }
+  }
+}
+```
+
+OpenCode V2 uses `mcp.servers` with `type: "remote"`. Do not copy the bare `mcpServers` block used by Kiro/Claude — OpenCode does not read that shape.
+
+The VectorLedger MCP server has no OAuth or header authentication — it is a plain HTTP endpoint. If OpenCode prompts for authentication, set `"oauth": false` on the `vledger` entry.
+
+**Step 2 — Verify OpenCode picks it up:**
+
+```bash
+# In the project directory
+opencode mcp list
+```
+
+You should see `✓ vledger connected`. In an OpenCode session, run `/mcps` to view the connection and its tools.
+
+**Notes:**
+- OpenCode V2 connects over HTTP with a Streamable-HTTP-style `POST` to the configured URL and does **not** fall back to the legacy `GET /sse` handshake for SSE-only servers. VectorLedger works because it also accepts JSON-RPC `POST` on `/sse` (the same path that supports Kiro V3). If that route is ever removed, OpenCode will stop connecting.
+- Tool names are prefixed with the server name, e.g. `vledger_verify_chain`. Under OpenCode's default Code Mode, tools are grouped under `tools.vledger.*`.
+- The `instructions` field returned by the server's `initialize` response is added to OpenCode's system prompt automatically, so the financial-domain guidance in `AGENT_SYSTEM_PROMPT` applies without extra configuration.
+
+---
+
 #### Claude Code
 
 **Config file:** `.mcp.json` in the project root (project-level) **or** `~/.claude.json` (user-level, under the `mcpServers` key for a specific project path).
@@ -1825,7 +1887,7 @@ Regardless of which agent you use, you can confirm the MCP server is reachable a
 ```bash
 # Health check — returns tool count and agent query usage
 curl http://127.0.0.1:3000/health
-# {"ok":true,"service":"vledger-mcp","version":"1.8.5","tools":15,
+# {"ok":true,"service":"vledger-mcp","version":"1.9.5","tools":15,
 #  "agent_queries_used":0,"agent_queries_limit":100,"agent_queries_remaining":100}
 ```
 
@@ -1948,22 +2010,38 @@ vledger license --data-dir /var/lib/vledger/data
 ### Install or Renew a License
 
 ```bash
-# Copy the license.json provided by VectorGuard Labs
-cp /path/to/new-license.json /var/lib/vledger/data/license.json
+# Install a downloaded signed license. The signature and expiry are verified
+# before it atomically replaces the active license.json.
+vledger license install /path/to/new-license.json \
+  --data-dir /var/lib/vledger/data
 
-# The daily license watcher picks it up at the next UTC midnight.
-# To apply immediately, restart the server:
-kill -TERM $(cat /var/run/vledger.pid)
-nohup vledger start --data-dir /var/lib/vledger/data --pgwire &
+# Or pull the current signed license from the VectorGuard license server.
+# Store the long-lived API token in a mode-0600 file instead of passing it
+# on the command line.
+vledger license sync \
+  --server https://licenses.vectorguardlabs.com \
+  --token-file /etc/vledger/license-token \
+  --data-dir /var/lib/vledger/data
 ```
+
+No service restart is required for pgwire or MCP. Running `vledger start --pgwire`
+and `vledger mcp` processes re-read the license every five seconds and activate
+newly entitled listeners automatically. Renewals with unchanged entitlements
+do not restart listeners. Replication is the exception: its entitlement is
+evaluated at startup, so restart the service after an upgrade or downgrade
+that changes replication access.
+
+For systemd deployments, install the units and hourly sync timer from
+`deploy/systemd/`. See [deploy/systemd/README.md](deploy/systemd/README.md).
 
 ### License Expiry Behavior
 
-- Checked at startup and at UTC midnight daily via a background watcher
-- Paid features are disabled at the next midnight tick on expiry — no restart required
+- Checked at startup and every five seconds by the live license monitor
+- Pgwire and MCP listeners stop when their entitlement is lost; the core ledger stays up
+- Replication is initialized at startup and requires a service restart to change
 - Free tier operates indefinitely with no license file
 
-**What happens to your data when a license lapses.** Nothing is locked. The ledger, hash chain, and all stored data remain readable and writable on the Free tier. Only paid features switch off: the pgwire listener, replication, MCP/AI features, `compliance-report`, HSM key-source setup and key rotation, and audit-log export beyond the tier window (Free 30 days, Starter 90 days). `vledger export`, `backup`, `restore`, `verify`, `reconcile`, and `audit-package` keep working on every tier. If you intend to leave VectorLedger, follow [DECOMMISSION.md](./DECOMMISSION.md) and finish the exports while the license is still active.
+**What happens to your data when a license lapses.** Nothing is locked. The ledger, hash chain, and all stored data remain readable and writable on the Free tier. Pgwire and MCP listeners stop within five seconds. Replication and startup-gated features (compliance reports, HSM key-source setup, key rotation) are evaluated at the next service start. Audit-log export falls back to the Free 30-day window. `vledger export`, `backup`, `restore`, `verify`, `reconcile`, and `audit-package` keep working on every tier. If you intend to leave VectorLedger, follow [DECOMMISSION.md](./DECOMMISSION.md) and finish the exports while the license is still active.
 
 Contact **pavon@vectorguardlabs.com** at least 30 days before expiry.
 
@@ -2951,7 +3029,7 @@ Expected response:
 {
   "ok": true,
   "service": "vledger-mcp",
-  "version": "1.8.5",
+  "version": "1.9.5",
   "tools": 15
 }
 ```
@@ -2962,7 +3040,7 @@ Tell the bank: *"VectorLedger now exposes 15 tools over the Model Context Protoc
 
 ### Step 8 — Connect the AI Agent
 
-Add VectorLedger to your AI client (Kiro, Claude Desktop, or Cursor):
+Add VectorLedger to your AI client (Kiro, Claude Desktop, OpenCode, or Cursor):
 
 ```json
 {

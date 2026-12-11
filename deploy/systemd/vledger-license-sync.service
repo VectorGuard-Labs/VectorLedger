@@ -1,0 +1,19 @@
+[Unit]
+Description=Pull and install the current VectorLedger signed license
+Documentation=file:///opt/vledger/OPERATIONS.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=vledger
+Group=vledger
+EnvironmentFile=/etc/vledger/vledger.env
+ExecStart=/opt/vledger/bin/vledger --data-dir /opt/vledger/data license sync \
+  --token-file /etc/vledger/license-token
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/vledger/data

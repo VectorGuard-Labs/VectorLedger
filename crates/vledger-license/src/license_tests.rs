@@ -280,15 +280,7 @@ mod tests {
     /// Feature Display and FromStr round-trip for all variants.
     #[test]
     fn feature_display_parse_roundtrip() {
-        let features = [
-            Feature::PgWire,
-            Feature::Replication,
-            Feature::Hsm,
-            Feature::ComplianceReport,
-            Feature::AuditExportUnlimited,
-            Feature::MultiNode,
-        ];
-        for feature in &features {
+        for feature in &Feature::ALL {
             let s = feature.to_string();
             let parsed: Feature = s.parse().expect("feature must parse from its own display");
             assert_eq!(

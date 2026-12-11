@@ -15,7 +15,10 @@ mod audit_package;
 mod backup;
 mod export;
 mod key_rotation;
+mod license_install;
+mod license_sync;
 mod self_test;
+mod service;
 
 use std::path::PathBuf;
 
@@ -462,9 +465,12 @@ enum Commands {
         #[arg(long)]
         primary: Option<String>,
     },
-    /// Show the active license tier, features, and expiry.
+    /// Show, install, or synchronize the active license.
     #[command(name = "license")]
-    License,
+    License {
+        #[command(subcommand)]
+        action: Option<LicenseAction>,
+    },
 
     /// One-time migration: populate the SQLite entry index from the WAL.
     ///
@@ -690,6 +696,35 @@ enum Commands {
     Rules {
         #[command(subcommand)]
         action: RulesAction,
+    },
+}
+
+/// Sub-actions for `vledger license`.
+#[derive(Subcommand)]
+enum LicenseAction {
+    /// Show the active license tier, features, and expiry.
+    Show,
+    /// Install a signed license file and activate entitlements.
+    Install {
+        /// Path to the downloaded, signed license file.
+        #[arg(value_name = "LICENSE_FILE")]
+        file: PathBuf,
+    },
+    /// Pull the current signed license from the VectorGuard license server.
+    ///
+    /// Reads VLEDGER_LICENSE_URL and VLEDGER_LICENSE_TOKEN when flags are
+    /// omitted. Use --token-file to avoid putting the API token in shell
+    /// history or the systemd command line.
+    Sync {
+        /// License server base URL, e.g. https://licenses.example.com.
+        #[arg(long)]
+        server: Option<String>,
+        /// Long-lived API token. Prefer --token-file or the environment.
+        #[arg(long)]
+        token: Option<String>,
+        /// File containing the API token (mode 0600 recommended).
+        #[arg(long)]
+        token_file: Option<PathBuf>,
     },
 }
 
@@ -1029,7 +1064,16 @@ async fn main() -> Result<()> {
         Commands::User { action, ca_cert } => {
             cmd_user(&cli.data_dir, action, ca_cert.as_deref()).await
         }
-        Commands::License => cmd_license(&cli.data_dir),
+        Commands::License { action } => match action {
+            Some(LicenseAction::Install { file }) => cmd_license_install(&cli.data_dir, &file),
+            Some(LicenseAction::Sync {
+                server,
+                token,
+                token_file,
+            }) => cmd_license_sync(&cli.data_dir, server, token, token_file).await,
+            Some(LicenseAction::Show) => cmd_license(&cli.data_dir),
+            None => cmd_license(&cli.data_dir),
+        },
         Commands::MigrateToSqlite => cmd_migrate_to_sqlite(&cli.data_dir).await,
         Commands::BackupVerify { from, decrypt } => {
             cmd_backup_verify(&cli.data_dir, &from, decrypt).await
@@ -1395,28 +1439,36 @@ async fn cmd_start(
     }
 
     // ── License check ─────────────────────────────────────────────────────
-    // Load the license synchronously at startup so we can gate features and
-    // print the banner before anything else starts.  After the shutdown token
-    // is wired up (below) we hand this off to the daily background watcher
-    // which refreshes it at each UTC midnight — ensuring a downgrade applied
-    // on Monday is in effect by Tuesday without requiring a restart.
+    // Load the license synchronously at startup so we can print the banner
+    // before anything else starts.  Licensed listeners subscribe to the
+    // monitor below and activate as soon as a signed entitlement is present.
     let initial_license = vledger_license::LicenseStore::load_or_free(data_dir);
 
-    if pgwire {
-        initial_license
-            .require_feature(vledger_license::Feature::PgWire)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if pgwire && !initial_license.has_feature(&vledger_license::Feature::PgWire) {
+        tracing::warn!(
+            tier = %initial_license.tier,
+            "--pgwire requested but the current license does not include it. \
+             The listener will start automatically when an entitled license is installed."
+        );
     }
 
     // ── Replication license check ─────────────────────────────────────────
-    // WAL replication is a Growth+ feature. Gate it now if a replication
-    // config file is present so the server refuses to start rather than
-    // silently running without replication when a user is on a lower tier.
-    if data_dir.join("replication.json").exists() {
-        initial_license
-            .require_feature(vledger_license::Feature::Replication)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // WAL replication is a Growth+ feature. A lapsed license must not prevent
+    // the core ledger from starting, so an unentitled replication config is
+    // skipped with a warning rather than aborting `vledger start`.
+    let replication_enabled = data_dir.join("replication.json").exists()
+        && initial_license.has_feature(&vledger_license::Feature::Replication);
+    if data_dir.join("replication.json").exists() && !replication_enabled {
+        tracing::warn!(
+            tier = %initial_license.tier,
+            "replication.json is present but replication is not licensed at startup. \
+             The core ledger will start without the WAL shipper. Restart the \
+             service after installing a Replication entitlement to enable it."
+        );
     }
+    // The WAL shipper is wired once at startup below. Replication changes
+    // therefore require a service restart, including removing a lost
+    // entitlement from an already-running shipper. pgwire and MCP need none.
 
     info!("Opening ledger at {}", data_dir.display());
     let ledger = std::sync::Arc::new(tokio::sync::RwLock::new(
@@ -1504,52 +1556,20 @@ async fn cmd_start(
     }
     initial_license.print_banner();
     if pgwire {
-        println!("  PgWire     : 127.0.0.1:5432  (PostgreSQL wire protocol)");
+        println!("  PgWire     : 127.0.0.1:5432  (license-supervised)");
     }
     println!("──────────────────────────────────────────────────");
 
     // ── Graceful shutdown: wire SIGTERM and CTRL-C to a CancellationToken ──
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    {
-        let token = shutdown.clone();
-        tokio::spawn(async move {
-            let ctrl_c = tokio::signal::ctrl_c();
-            #[cfg(unix)]
-            {
-                use tokio::signal::unix::{signal, SignalKind};
-                match signal(SignalKind::terminate()) {
-                    Ok(mut sigterm) => {
-                        tokio::select! {
-                            _ = ctrl_c         => tracing::info!("CTRL-C received — shutting down"),
-                            _ = sigterm.recv() => tracing::info!("SIGTERM received — shutting down"),
-                        }
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            "Failed to install SIGTERM handler: {e}. \
-                             SIGTERM will be ignored — only CTRL-C will trigger graceful shutdown."
-                        );
-                        ctrl_c.await.ok();
-                        tracing::info!("CTRL-C received — shutting down");
-                    }
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                ctrl_c.await.ok();
-                tracing::info!("CTRL-C received — shutting down");
-            }
-            token.cancel();
-        });
-    }
+    let shutdown = service::shutdown_token("vledger");
 
-    // ── Daily license watcher ─────────────────────────────────────────────
-    // Wrap the initial license in a shared RwLock and spawn a background task
-    // that re-reads license.json at each UTC midnight.  Any downgrade or
-    // expiry applied during the day takes effect at the next midnight tick
-    // without requiring a server restart.
-    let _license =
-        vledger_license::spawn_license_watcher(data_dir, initial_license, shutdown.clone());
+    // ── License monitor ───────────────────────────────────────────────────
+    // Re-reads license.json frequently enough for a billing agent to install
+    // or remove a license without a restart. Licensed listeners subscribe to
+    // the resulting entitlement stream.
+    let _license_monitor =
+        vledger_license::LicenseMonitor::start(data_dir, initial_license, shutdown.clone());
+    let license_updates = _license_monitor.subscribe();
 
     let catalog_dir_str = data_dir.join("catalog").to_string_lossy().to_string();
     let mut config_with_catalog = config.clone();
@@ -1577,16 +1597,29 @@ async fn cmd_start(
             catalog_dir: None,
             max_connections,
         };
-        let pg_server = vledger_pgwire::PgWireServer::new_shared(
-            pg_config,
-            std::sync::Arc::clone(&ledger),
-            std::sync::Arc::clone(&user_store),
-        );
-        let pg_token = shutdown.clone();
+        let pg_ledger = std::sync::Arc::clone(&ledger);
+        let pg_users = std::sync::Arc::clone(&user_store);
+        let pg_shutdown = shutdown.clone();
+        let pg_licenses = license_updates.clone();
         tokio::spawn(async move {
-            if let Err(e) = pg_server.run(pg_token).await {
-                tracing::error!("PgWire server error: {e}");
-            }
+            vledger_license::supervise_licensed_service(
+                pg_licenses,
+                vledger_license::Feature::PgWire,
+                "pgwire",
+                false,
+                pg_shutdown,
+                move |token, _license| {
+                    let config = pg_config.clone();
+                    let ledger = std::sync::Arc::clone(&pg_ledger);
+                    let users = std::sync::Arc::clone(&pg_users);
+                    async move {
+                        vledger_pgwire::PgWireServer::new_shared(config, ledger, users)
+                            .run(token)
+                            .await
+                    }
+                },
+            )
+            .await;
         });
     }
 
@@ -1772,8 +1805,8 @@ async fn cmd_start(
         config_with_catalog,
         ledger.clone(),
         user_store,
-        // Wire the WAL shipper when replication.json is present.
-        if data_dir.join("replication.json").exists() {
+        // Wire the WAL shipper only when replication is licensed at startup.
+        if replication_enabled {
             match vledger_replication::ReplicationConfig::load(data_dir) {
                 Ok(cfg) if matches!(cfg.role, vledger_replication::ReplicationRole::Primary) => {
                     match vledger_replication::WalShipper::new(cfg, data_dir) {
@@ -2840,6 +2873,39 @@ async fn cmd_backup_verify(
 
 // ── license ───────────────────────────────────────────────────────────────────
 
+fn cmd_license_install(data_dir: &PathBuf, file: &PathBuf) -> Result<()> {
+    let source = license_install::resolve_source(file)?;
+    let license = license_install::install(&source, data_dir)?;
+    license_install::print_installed(&license, data_dir);
+    Ok(())
+}
+
+async fn cmd_license_sync(
+    data_dir: &PathBuf,
+    server: Option<String>,
+    token: Option<String>,
+    token_file: Option<PathBuf>,
+) -> Result<()> {
+    let server = license_sync::resolve_server(server)?;
+    let token = license_sync::resolve_token(token, token_file)?;
+    let (outcome, license) = license_sync::sync(&server, &token, data_dir).await?;
+
+    match outcome {
+        license_sync::SyncOutcome::Installed => {
+            println!("✓ New license installed and verified.");
+            license_install::print_installed(&license, data_dir);
+        }
+        license_sync::SyncOutcome::Unchanged => {
+            println!(
+                "✓ License is already current ({}, expires {}).
+  Activation : automatic (license watcher)",
+                license.tier, license.expires_at
+            );
+        }
+    }
+    Ok(())
+}
+
 fn cmd_license(data_dir: &PathBuf) -> Result<()> {
     let license = vledger_license::LicenseStore::load_or_free(data_dir);
 
@@ -2865,15 +2931,7 @@ fn cmd_license(data_dir: &PathBuf) -> Result<()> {
     }
     println!("──────────────────────────────────────────────────");
 
-    let all_features = [
-        vledger_license::Feature::PgWire,
-        vledger_license::Feature::Replication,
-        vledger_license::Feature::Hsm,
-        vledger_license::Feature::ComplianceReport,
-        vledger_license::Feature::AuditExportUnlimited,
-        vledger_license::Feature::MultiNode,
-        vledger_license::Feature::AgenticAi,
-    ];
+    let all_features = vledger_license::Feature::ALL;
 
     println!("  Features:");
     for feature in &all_features {
@@ -6552,6 +6610,10 @@ async fn cmd_migrate_to_sqlite(data_dir: &std::path::Path) -> anyhow::Result<()>
 
 /// Start an embedded MCP server.
 ///
+/// The MCP process stays alive on every tier. Its HTTP listener is supervised
+/// by the signed license: it starts when AgenticAI is granted and stops when
+/// that entitlement is removed.
+///
 /// Mode selection:
 /// 1. `--server host:port` provided → network mode (proxy through running server)
 /// 2. No `--server`, but default port 5433 is reachable → network mode (auto-detect)
@@ -6564,148 +6626,147 @@ async fn cmd_mcp(
     username: Option<&str>,
     password: Option<&str>,
 ) -> Result<()> {
-    use std::sync::{Arc, RwLock};
+    if !data_dir.is_dir() {
+        anyhow::bail!(
+            "Data directory {:?} does not exist.\n\
+             Initialise first with `vledger init`.",
+            data_dir
+        );
+    }
 
-    // ── License gate ──────────────────────────────────────────────────────────
-    let license = vledger_license::LicenseStore::load_or_free(data_dir);
-    license
-        .require_feature(vledger_license::Feature::AgenticAi)
-        .map_err(|_| anyhow::anyhow!(
-            "The Agentic AI feature (vledger mcp) requires a Starter, Growth, or Enterprise license.\n\
-             \n\
-             Current tier: {}\n\
-             \n\
-             To upgrade: contact pavon@vectorguardlabs.com\n\
-             Pricing:    https://github.com/pavondunbar/VectorLedger#licensing",
-            license.tier
-        ))?;
-
-    let resolved_username = username
+    let username = username
         .map(|s| s.to_string())
         .or_else(|| std::env::var("VLEDGER_CLI_USER").ok())
         .unwrap_or_else(|| "admin".to_string());
-
-    let resolved_password = password
+    let password = password
         .map(|s| s.to_string())
         .or_else(|| std::env::var("VLEDGER_CLI_PASSWORD").ok())
         .unwrap_or_default();
 
-    // ── Resolve server address ────────────────────────────────────────────────
-    let server_addr = server.map(|s| s.to_string()).or_else(|| {
-        let addr = "127.0.0.1:5433";
-        if std::net::TcpStream::connect_timeout(
-            &addr.parse().unwrap(),
-            std::time::Duration::from_millis(200),
-        )
-        .is_ok()
-        {
-            Some(addr.to_string())
-        } else {
-            None
-        }
-    });
+    let shutdown = service::shutdown_token("mcp");
+    let initial_license = vledger_license::LicenseStore::load_or_free(data_dir);
+    let license_monitor =
+        vledger_license::LicenseMonitor::start(data_dir, initial_license, shutdown.clone());
+    let licenses = license_monitor.subscribe();
 
-    let config = vledger_mcp::McpConfig {
+    let task = McpTask {
         bind: bind.to_string(),
-        username: resolved_username.clone(),
-        password: resolved_password.clone(),
-        monthly_limit: match license.tier {
-            vledger_license::LicenseTier::Starter => vledger_mcp::LIMIT_STARTER,
-            vledger_license::LicenseTier::Growth => vledger_mcp::LIMIT_GROWTH,
-            vledger_license::LicenseTier::Enterprise => vledger_mcp::LIMIT_UNLIMITED,
-            // Free is already blocked above; this arm is unreachable but must compile.
-            vledger_license::LicenseTier::Free => vledger_mcp::LIMIT_STARTER,
-        },
         data_dir: data_dir.clone(),
-        session_timeout_secs: 30 * 60, // 30 minutes
+        server: server.map(str::to_string),
+        ca_cert: ca_cert.map(str::to_string),
+        username,
+        password,
     };
 
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let shutdown_clone = shutdown.clone();
-    tokio::spawn(async move {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("Failed to listen for Ctrl-C");
-        info!("Shutdown signal received — stopping MCP server");
-        shutdown_clone.cancel();
-    });
+    vledger_license::supervise_licensed_service(
+        licenses,
+        vledger_license::Feature::AgenticAi,
+        "mcp",
+        true,
+        shutdown,
+        move |token, license| {
+            let task = task.clone();
+            async move { task.run(token, license).await }
+        },
+    )
+    .await;
 
-    if let Some(addr) = server_addr {
-        // ── Network mode ──────────────────────────────────────────────────────
-        let limit_str = match config.monthly_limit {
-            0 => "unlimited".to_string(),
-            n => format!("{n}/month"),
-        };
-        println!("VectorLedger MCP server starting on http://{bind}");
-        println!("  Mode         : network (proxying through vledger server at {addr})");
-        println!("  SSE endpoint : http://{bind}/sse");
-        println!("  Health check : http://{bind}/health");
-        println!("  Tools        : 15 (7 query/write + 5 reasoning + 1 identity + 2 correction)");
-        println!("  Agent Queries: {limit_str}");
-        println!();
-        println!("Point your MCP client at: http://{bind}/sse");
-        println!("Press Ctrl-C to stop.");
-        println!();
+    // Keep the monitor alive until the supervisor exits.
+    let _ = license_monitor;
+    Ok(())
+}
 
-        let conn = vledger_mcp::network::NetworkConnection::connect(
-            &addr,
-            &resolved_username,
-            &resolved_password,
-            ca_cert,
-        )
-        .await
-        .with_context(|| {
-            format!(
-                "Failed to connect MCP server to vledger at {addr}.\n\
-             Make sure `vledger start` is running and the credentials are correct."
+#[derive(Clone)]
+struct McpTask {
+    bind: String,
+    data_dir: std::path::PathBuf,
+    server: Option<String>,
+    ca_cert: Option<String>,
+    username: String,
+    password: String,
+}
+
+impl McpTask {
+    async fn run(
+        &self,
+        token: tokio_util::sync::CancellationToken,
+        license: vledger_license::LicenseStore,
+    ) -> Result<()> {
+        let config = mcp_config(
+            &self.bind,
+            &self.data_dir,
+            &self.username,
+            &self.password,
+            &license,
+        );
+
+        // Re-evaluate on every supervised start. If the ledger was not yet
+        // listening when MCP started, the next attempt after a listener exit
+        // switches to network mode instead of fighting over the data lock.
+        if let Some(addr) = self.server.clone().or_else(detect_local_server) {
+            info!(bind = %self.bind, server = %addr, "Starting MCP in network mode");
+            let conn = vledger_mcp::network::NetworkConnection::connect(
+                &addr,
+                &self.username,
+                &self.password,
+                self.ca_cert.as_deref(),
             )
-        })?;
-
-        vledger_mcp::McpServer::new_network(config, Arc::new(conn))
-            .run(shutdown)
             .await
-    } else {
-        // ── Direct mode ───────────────────────────────────────────────────────
-        if !data_dir.exists() {
-            anyhow::bail!(
-                "Data directory {:?} does not exist.\n\
-                 Initialise first with `vledger init`, or start the server with\n\
-                 `vledger start` and use `vledger mcp --server 127.0.0.1:5433`.",
-                data_dir
+            .with_context(|| {
+                format!(
+                    "Failed to connect MCP server to vledger at {addr}.\n\
+                     Make sure `vledger start` is running and credentials are correct."
+                )
+            })?;
+            vledger_mcp::McpServer::new_network(config, std::sync::Arc::new(conn))
+                .run(token)
+                .await
+        } else {
+            info!(
+                bind = %self.bind,
+                data_dir = %self.data_dir.display(),
+                "Starting MCP in direct mode"
             );
+            let catalog_dir = self.data_dir.join("catalog");
+            let user_store = std::sync::Arc::new(
+                vledger_server::UserStore::open(&catalog_dir)
+                    .context("Failed to open user store")?,
+            );
+            let ledger = std::sync::Arc::new(std::sync::RwLock::new(
+                vledger_ledger::LedgerStore::open(&self.data_dir).context(
+                    "Failed to open ledger — is `vledger start` already running?\n\
+                     If so, use: vledger mcp --server 127.0.0.1:5433",
+                )?,
+            ));
+            vledger_mcp::McpServer::new(config, ledger, user_store)
+                .run(token)
+                .await
         }
+    }
+}
 
-        println!("VectorLedger MCP server starting on http://{bind}");
-        println!("  Mode         : direct (opening data directory)");
-        println!("  SSE endpoint : http://{bind}/sse");
-        println!("  Health check : http://{bind}/health");
-        println!("  Tools        : 15 (7 query/write + 5 reasoning + 1 identity + 2 correction)");
-        println!(
-            "  Agent Queries: {}",
-            match config.monthly_limit {
-                0 => "unlimited".to_string(),
-                n => format!("{n}/month"),
-            }
-        );
-        println!();
-        println!("Point your MCP client at: http://{bind}/sse");
-        println!("Press Ctrl-C to stop.");
-        println!();
+fn detect_local_server() -> Option<String> {
+    let addr = "127.0.0.1:5433";
+    let socket_addr = addr.parse().ok()?;
+    std::net::TcpStream::connect_timeout(&socket_addr, std::time::Duration::from_millis(200))
+        .is_ok()
+        .then(|| addr.to_string())
+}
 
-        let catalog_dir = data_dir.join("catalog");
-        let user_store = Arc::new(
-            vledger_server::UserStore::open(&catalog_dir).context("Failed to open user store")?,
-        );
-        let ledger = Arc::new(RwLock::new(
-            vledger_ledger::LedgerStore::open(data_dir).context(
-                "Failed to open ledger — is `vledger start` already running?\n\
-                          If so, use: vledger mcp --server 127.0.0.1:5433",
-            )?,
-        ));
-
-        vledger_mcp::McpServer::new(config, ledger, user_store)
-            .run(shutdown)
-            .await
+fn mcp_config(
+    bind: &str,
+    data_dir: &std::path::PathBuf,
+    username: &str,
+    password: &str,
+    license: &vledger_license::LicenseStore,
+) -> vledger_mcp::McpConfig {
+    vledger_mcp::McpConfig {
+        bind: bind.to_string(),
+        username: username.to_string(),
+        password: password.to_string(),
+        monthly_limit: service::mcp_limit_for_tier(&license.tier),
+        data_dir: data_dir.clone(),
+        session_timeout_secs: 30 * 60,
     }
 }
 

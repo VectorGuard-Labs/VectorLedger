@@ -100,7 +100,7 @@ impl LicenseFile {
 // ── Active in-memory license ──────────────────────────────────────────────────
 
 /// The active license loaded at startup.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LicenseStore {
     pub licensee: String,
     pub email: String,
@@ -119,6 +119,18 @@ impl LicenseStore {
     /// If `license.json` does not exist, returns an in-memory Free tier
     /// license (no file required for free tier use).
     pub fn load_or_free(data_dir: &Path) -> Self {
+        Self::load_or_free_impl(data_dir, true)
+    }
+
+    /// Load the license without emitting diagnostics.
+    ///
+    /// Used by the polling watcher so an invalid file does not print the same
+    /// warning every few seconds.
+    pub(crate) fn load_or_free_quiet(data_dir: &Path) -> Self {
+        Self::load_or_free_impl(data_dir, false)
+    }
+
+    fn load_or_free_impl(data_dir: &Path, emit_warning: bool) -> Self {
         let license_path = data_dir.join("license.json");
 
         if !license_path.exists() {
@@ -128,23 +140,33 @@ impl LicenseStore {
         match Self::load_from_file(&license_path) {
             Ok(store) => store,
             Err(e) => {
-                // Log the error but fall back to Free so the server can still
-                // start — just without paid features.
-                eprintln!(
-                    "⚠  License error: {e}\n   \
-                     Falling back to Free tier. \
-                     Fix license.json or contact pavon@vectorguardlabs.com"
-                );
+                // Fall back to Free so the server can still start — just
+                // without paid features.
+                if emit_warning {
+                    eprintln!(
+                        "⚠  License error: {e}\n   \
+                         Falling back to Free tier. \
+                         Fix license.json or contact pavon@vectorguardlabs.com"
+                    );
+                }
                 Self::free()
             }
         }
     }
 
-    /// Load and verify a license from an explicit path.  Returns an error
+    /// Load and verify a license from an explicit path. Returns an error
     /// if the file is missing, malformed, expired, or has an invalid signature.
     pub fn load_from_file(path: &Path) -> Result<Self, LicenseError> {
-        let json = std::fs::read_to_string(path)?;
-        let file: LicenseFile = serde_json::from_str(&json)?;
+        let bytes = std::fs::read(path)?;
+        Self::load_from_bytes(&bytes)
+    }
+
+    /// Load and verify a license from its exact serialized bytes.
+    ///
+    /// Callers that subsequently persist the license should use this entry
+    /// point so the bytes verified are exactly the bytes installed.
+    pub fn load_from_bytes(bytes: &[u8]) -> Result<Self, LicenseError> {
+        let file: LicenseFile = serde_json::from_slice(bytes)?;
 
         // ── Signature verification ────────────────────────────────────────
         let pubkey_bytes = hex::decode(VECTORGUARD_LICENSE_PUBKEY_HEX)
@@ -246,6 +268,22 @@ impl LicenseStore {
     /// Returns true if the feature is available (non-error version).
     pub fn has_feature(&self, feature: &Feature) -> bool {
         self.features.contains(feature) || self.tier.default_features().contains(feature)
+    }
+
+    /// Returns true when another license grants the same effective
+    /// entitlements.
+    ///
+    /// Renewal metadata (issue date, expiry date, licensee contact) may change
+    /// without restarting listeners. Only the tier or feature list alters what
+    /// a running service is allowed to do.
+    pub fn has_same_entitlements(&self, other: &Self) -> bool {
+        if self.tier != other.tier {
+            return false;
+        }
+
+        Feature::ALL
+            .iter()
+            .all(|feature| self.has_feature(feature) == other.has_feature(feature))
     }
 
     /// Days remaining until expiry.  Returns `None` for the free (no-expiry) tier.
