@@ -14,6 +14,10 @@
 //! calls `license.require_feature(Feature::PgWire)?` — this returns `Ok(())`
 //! or a descriptive `LicenseError::FeatureNotEntitled` with an upgrade URL.
 //!
+//! Long-running listeners use `activation::supervise_licensed_service` so they
+//! start and stop when signed-license entitlements change, without requiring
+//! an operator to restart the enclosing process.
+//!
 //! ## License file format (`license.json`)
 //!
 //! ```json
@@ -24,7 +28,7 @@
 //!   "issued_at":  "2026-08-06",
 //!   "expires_at": "2027-08-06",
 //!   "features":   ["pgwire", "replication", "hsm", "compliance_report",
-//!                  "audit_export_unlimited", "multi_node"],
+//!                  "audit_export_unlimited", "multi_node", "agentic_ai"],
 //!   "signature":  "<hex-encoded Ed25519 signature over canonical payload>"
 //! }
 //! ```
@@ -32,6 +36,7 @@
 //! The signature covers `canonical_payload()` — a deterministic JSON encoding
 //! of all fields except `signature` itself.
 
+pub mod activation;
 pub mod error;
 pub mod store;
 pub mod tier;
@@ -40,7 +45,8 @@ pub mod watcher;
 #[cfg(test)]
 mod license_tests;
 
+pub use activation::supervise_licensed_service;
 pub use error::LicenseError;
 pub use store::LicenseStore;
 pub use tier::{Feature, LicenseTier};
-pub use watcher::{spawn_license_watcher, SharedLicense};
+pub use watcher::{LicenseMonitor, SharedLicense};

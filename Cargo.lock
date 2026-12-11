@@ -3036,6 +3036,7 @@ dependencies = [
  "uuid",
  "vledger-crypto",
  "vledger-ledger",
+ "vledger-license",
  "vledger-server",
  "vledger-sql",
 ]

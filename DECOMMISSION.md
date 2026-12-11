@@ -26,9 +26,11 @@ This guide applies to every tier. It also covers the case where your paid licens
 
 ## 1. What a lapsed license changes
 
-Your data is never locked behind a license. When a license expires or is cancelled, the server falls back to the **Free** tier at the next UTC midnight, without a restart. The ledger, its hash chain, and all of your data stay readable and writable.
+Your data is never locked behind a license. When a license expires or is cancelled, running servers fall back to the **Free** tier within five seconds, without a restart. The ledger, its hash chain, and all of your data stay readable and writable.
 
-Only paid *features* turn off. For decommissioning, this is what matters:
+Pgwire and MCP listeners stop within five seconds. Replication is initialized
+at service startup and follows the entitlement on the next restart. For
+decommissioning, this is what matters:
 
 | Command | Free | Starter | Growth / Enterprise |
 |---|---|---|---|

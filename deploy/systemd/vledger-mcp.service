@@ -1,0 +1,29 @@
+[Unit]
+Description=VectorLedger MCP server (license-supervised)
+Documentation=file:///opt/vledger/OPERATIONS.md
+After=network-online.target vledger.service
+Wants=network-online.target vledger.service
+
+[Service]
+Type=simple
+User=vledger
+Group=vledger
+EnvironmentFile=/etc/vledger/vledger.env
+# --server is explicit so a systemd startup race can never make MCP open the
+# ledger's data directory directly. The supervisor retries the connection.
+# VLEDGER_CLI_USER and VLEDGER_CLI_PASSWORD are read from the EnvironmentFile.
+ExecStart=/opt/vledger/bin/vledger --data-dir /opt/vledger/data mcp \
+  --bind 127.0.0.1:3000 \
+  --server 127.0.0.1:5433
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/vledger/data
+
+[Install]
+WantedBy=multi-user.target

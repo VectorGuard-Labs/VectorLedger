@@ -24,6 +24,19 @@ pub enum Feature {
     AgenticAi,
 }
 
+impl Feature {
+    /// Every feature known to the license format.
+    pub const ALL: [Self; 7] = [
+        Self::PgWire,
+        Self::Replication,
+        Self::Hsm,
+        Self::ComplianceReport,
+        Self::AuditExportUnlimited,
+        Self::MultiNode,
+        Self::AgenticAi,
+    ];
+}
+
 impl std::fmt::Display for Feature {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
@@ -61,11 +74,11 @@ impl std::str::FromStr for Feature {
 pub enum LicenseTier {
     /// Free tier — core ledger only, single node, 30-day audit export.
     Free,
-    /// Starter tier — adds PostgreSQL wire protocol, 90-day audit export.
-    /// Single node, no replication. $999/month.
+    /// Starter tier — adds PostgreSQL wire protocol, AgenticAI, and 90-day
+    /// audit export. Single node, no replication.
     Starter,
-    /// Growth tier — pgwire, replication, unlimited audit export, full
-    /// compliance reports. $2499/month.
+    /// Growth tier — pgwire, replication, unlimited audit export, AgenticAI,
+    /// and full compliance reports.
     Growth,
     /// Enterprise tier — all features, hardware HSM, multi-node. Contact Sales.
     Enterprise,

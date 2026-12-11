@@ -764,7 +764,7 @@ NOTICE:  Merkle root: 5a8b9ce38e7e95d66070c74d889fbe1811d9a19e459889839fc2384780
 
 ## Licensing Tiers
 
-License files (`license.json`) are Ed25519-signed by VectorGuard Labs and verified against the public key baked into the binary. The server checks the license at startup and at UTC midnight daily.
+License files (`license.json`) are Ed25519-signed by VectorGuard Labs and verified against the public key baked into the binary. Running processes re-check the file every five seconds. Installing a signed license activates pgwire and MCP automatically; renewals with unchanged entitlements do not restart listeners.
 
 | Tier | Features | Price |
 |---|---|---|
@@ -775,7 +775,14 @@ License files (`license.json`) are Ed25519-signed by VectorGuard Labs and verifi
 
 Contact `pavon@vectorguardlabs.com` to purchase or renew a license.
 
-**If a license lapses or is cancelled,** the server falls back to the Free tier at the next UTC midnight. Your data is never locked: the ledger stays readable and writable, and `vledger export`, `backup`, `restore`, `verify`, and `audit-package` keep working. Only paid features turn off (pgwire, replication, MCP/AI, compliance reports, HSM setup, and audit-log export beyond 30 days). To leave VectorLedger entirely, see [DECOMMISSION.md](./DECOMMISSION.md).
+**If a license lapses or is cancelled,** running processes fall back to the Free tier within five seconds. Your data is never locked: the ledger stays readable and writable, and `vledger export`, `backup`, `restore`, `verify`, and `audit-package` keep working. Pgwire and MCP listeners stop automatically. Replication is initialized at startup and stops or starts on the next service restart. Compliance reports and HSM setup are gated when invoked, and audit-log export falls back to 30 days. To leave VectorLedger entirely, see [DECOMMISSION.md](./DECOMMISSION.md).
+
+For unattended upgrades, install a signed license (activating listeners without a restart) or pull it from the billing server:
+```bash
+vledger license install /path/to/license.json --data-dir ./vledger-data
+vledger license sync --data-dir ./vledger-data
+```
+See [OPERATIONS.md](./OPERATIONS.md) for systemd units and the hourly sync timer.
 
 Check your current license:
 ```bash

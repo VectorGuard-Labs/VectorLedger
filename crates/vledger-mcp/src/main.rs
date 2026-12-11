@@ -1,9 +1,8 @@
 //! Standalone `vledger-mcp` binary.
 //!
 //! Starts a Model Context Protocol server backed by a VectorLedger data
-//! directory.  Designed to run alongside `vledger start` — it opens the
-//! data directory in read-only-compatible mode or connects via the direct
-//! LedgerStore API when the main process is not running.
+//! directory. The process stays alive on every license tier; the MCP HTTP
+//! listener starts only while the signed license grants `agentic_ai`.
 //!
 //! ## Usage
 //! ```text
@@ -28,9 +27,8 @@ use anyhow::{Context, Result};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
+use vledger_license::{Feature, LicenseMonitor, LicenseStore};
 use vledger_mcp::{McpConfig, McpServer};
-
-// ── CLI ───────────────────────────────────────────────────────────────────────
 
 #[derive(clap::Parser, Debug)]
 #[command(
@@ -64,14 +62,11 @@ struct Cli {
     log_level: String,
 }
 
-// ── Entry point ───────────────────────────────────────────────────────────────
-
 #[tokio::main]
 async fn main() -> Result<()> {
     use clap::Parser;
     let cli = Cli::parse();
 
-    // Initialise tracing.
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -79,19 +74,7 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    // Resolve credentials.
-    let username = cli
-        .username
-        .or_else(|| std::env::var("VLEDGER_CLI_USER").ok())
-        .unwrap_or_else(|| "admin".to_string());
-
-    let password = cli
-        .password
-        .or_else(|| std::env::var("VLEDGER_CLI_PASSWORD").ok())
-        .unwrap_or_default();
-
-    // Open the data directory.
-    if !cli.data_dir.exists() {
+    if !cli.data_dir.is_dir() {
         anyhow::bail!(
             "Data directory {:?} does not exist.\n\
              Initialise first with `vledger init`.",
@@ -99,44 +82,111 @@ async fn main() -> Result<()> {
         );
     }
 
-    let catalog_dir = cli.data_dir.join("catalog");
-    let user_store = Arc::new(
-        vledger_server::UserStore::open(&catalog_dir).context("Failed to open user store")?,
-    );
+    let username = cli
+        .username
+        .or_else(|| std::env::var("VLEDGER_CLI_USER").ok())
+        .unwrap_or_else(|| "admin".to_string());
+    let password = cli
+        .password
+        .or_else(|| std::env::var("VLEDGER_CLI_PASSWORD").ok())
+        .unwrap_or_default();
 
-    let ledger = Arc::new(RwLock::new(
-        vledger_ledger::LedgerStore::open(&cli.data_dir).context("Failed to open ledger")?,
-    ));
+    let shutdown = shutdown_token();
+    let initial_license = LicenseStore::load_or_free(&cli.data_dir);
+    let monitor = LicenseMonitor::start(&cli.data_dir, initial_license, shutdown.clone());
+    let licenses = monitor.subscribe();
 
-    info!(
-        data_dir = %cli.data_dir.display(),
-        bind      = %cli.bind,
-        username  = %username,
-        "Starting vledger-mcp"
-    );
+    let task_data_dir = cli.data_dir.clone();
+    let task_bind = cli.bind.clone();
 
-    let config = McpConfig {
-        bind: cli.bind,
-        username,
-        password,
-        monthly_limit: vledger_mcp::LIMIT_UNLIMITED,
-        data_dir: cli.data_dir.clone(),
-        session_timeout_secs: 30 * 60, // 30 minutes
-    };
+    vledger_license::supervise_licensed_service(
+        licenses,
+        Feature::AgenticAi,
+        "mcp",
+        true,
+        shutdown,
+        move |token, license| {
+            let data_dir = task_data_dir.clone();
+            let bind = task_bind.clone();
+            let username = username.clone();
+            let password = password.clone();
+            async move {
+                let catalog_dir = data_dir.join("catalog");
+                let user_store = Arc::new(
+                    vledger_server::UserStore::open(&catalog_dir)
+                        .context("Failed to open user store")?,
+                );
+                let ledger = Arc::new(RwLock::new(
+                    vledger_ledger::LedgerStore::open(&data_dir)
+                        .context("Failed to open ledger")?,
+                ));
+                let config = McpConfig {
+                    bind: bind.clone(),
+                    username,
+                    password,
+                    monthly_limit: mcp_limit(&license),
+                    data_dir,
+                    session_timeout_secs: 30 * 60,
+                };
 
+                info!(
+                    bind = %bind,
+                    tier = %license.tier,
+                    "Starting licensed vledger-mcp"
+                );
+
+                McpServer::new(config, ledger, user_store).run(token).await
+            }
+        },
+    )
+    .await;
+
+    Ok(())
+}
+
+fn mcp_limit(license: &LicenseStore) -> u64 {
+    match license.tier {
+        vledger_license::LicenseTier::Starter => vledger_mcp::LIMIT_STARTER,
+        vledger_license::LicenseTier::Growth => vledger_mcp::LIMIT_GROWTH,
+        vledger_license::LicenseTier::Enterprise => vledger_mcp::LIMIT_UNLIMITED,
+        vledger_license::LicenseTier::Free => vledger_mcp::LIMIT_STARTER,
+    }
+}
+
+/// Create a cancellation token that fires on Ctrl-C or, on Unix, SIGTERM.
+fn shutdown_token() -> CancellationToken {
     let shutdown = CancellationToken::new();
-    let shutdown_clone = shutdown.clone();
+    let token = shutdown.clone();
 
-    // Graceful shutdown on Ctrl-C.
     tokio::spawn(async move {
-        tokio::signal::ctrl_c()
-            .await
-            .expect("Failed to listen for Ctrl-C");
-        info!("Shutdown signal received");
-        shutdown_clone.cancel();
+        let ctrl_c = tokio::signal::ctrl_c();
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            match signal(SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    tokio::select! {
+                        _ = ctrl_c => info!("CTRL-C received — shutting down"),
+                        _ = sigterm.recv() => {
+                            info!("SIGTERM received — shutting down");
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(
+                        "Failed to install SIGTERM handler: {e}. \
+                         Only CTRL-C will trigger graceful shutdown."
+                    );
+                    let _ = ctrl_c.await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = ctrl_c.await;
+        }
+        token.cancel();
     });
 
-    McpServer::new(config, ledger, user_store)
-        .run(shutdown)
-        .await
+    shutdown
 }

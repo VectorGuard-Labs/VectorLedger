@@ -389,7 +389,10 @@ Place in the data directory to activate replication.
 }
 ```
 
-Checked at startup and at UTC midnight daily via a background watcher. Downgrade/expiry takes effect at the next midnight tick without a restart.
+Running `vledger start` and `vledger mcp` processes re-read and re-verify this
+file every five seconds. Pgwire and MCP entitlement changes take effect without
+a restart. A renewal with identical entitlements updates the active snapshot
+without restarting listeners. Replication is initialized at service startup.
 
 ### `catalog/retention_policy.json`
 
@@ -505,7 +508,7 @@ vledger init --data-dir ./vledger-data --key-source file
 
 ### `vledger start`
 
-Start the TLS 1.3 server. Also starts: daily license watcher, hourly background `VERIFY_CHAIN`, WAL replication shipper (if `replication.json` present).
+Start the TLS 1.3 server. Also starts the live license monitor, hourly background `VERIFY_CHAIN`, and a WAL replication shipper when `replication.json` is present and replication is licensed at startup. Replication is initialized once at startup; restart the service after a replication entitlement change.
 
 ```bash
 vledger start \
@@ -962,11 +965,28 @@ All `user` subcommands accept `--ca-cert <PATH>` for non-loopback TLS when opera
 
 ### `vledger license`
 
-Show active license tier, features, and expiry date.
+Show active license tier, features, and expiry date. Install a signed file or
+pull the current license from the VectorGuard license server.
 
 ```bash
 vledger license --data-dir /var/lib/vledger/data
+
+# Verify and atomically install a downloaded signed license.
+vledger license install /path/to/license.json \
+  --data-dir /var/lib/vledger/data
+
+# Pull from the license server. HTTPS is required except loopback HTTP.
+# Prefer --token-file or VLEDGER_LICENSE_TOKEN over --token so the token is
+# not exposed in shell history or process command lines.
+vledger license sync \
+  --server https://licenses.vectorguardlabs.com \
+  --token-file /etc/vledger/license-token \
+  --data-dir /var/lib/vledger/data
 ```
+
+`license sync` reads `VLEDGER_LICENSE_URL` and `VLEDGER_LICENSE_TOKEN` when
+the corresponding flags are omitted. The signed file is fully verified
+(signature and expiry) before it atomically replaces `license.json`.
 
 ---
 
@@ -1990,22 +2010,38 @@ vledger license --data-dir /var/lib/vledger/data
 ### Install or Renew a License
 
 ```bash
-# Copy the license.json provided by VectorGuard Labs
-cp /path/to/new-license.json /var/lib/vledger/data/license.json
+# Install a downloaded signed license. The signature and expiry are verified
+# before it atomically replaces the active license.json.
+vledger license install /path/to/new-license.json \
+  --data-dir /var/lib/vledger/data
 
-# The daily license watcher picks it up at the next UTC midnight.
-# To apply immediately, restart the server:
-kill -TERM $(cat /var/run/vledger.pid)
-nohup vledger start --data-dir /var/lib/vledger/data --pgwire &
+# Or pull the current signed license from the VectorGuard license server.
+# Store the long-lived API token in a mode-0600 file instead of passing it
+# on the command line.
+vledger license sync \
+  --server https://licenses.vectorguardlabs.com \
+  --token-file /etc/vledger/license-token \
+  --data-dir /var/lib/vledger/data
 ```
+
+No service restart is required for pgwire or MCP. Running `vledger start --pgwire`
+and `vledger mcp` processes re-read the license every five seconds and activate
+newly entitled listeners automatically. Renewals with unchanged entitlements
+do not restart listeners. Replication is the exception: its entitlement is
+evaluated at startup, so restart the service after an upgrade or downgrade
+that changes replication access.
+
+For systemd deployments, install the units and hourly sync timer from
+`deploy/systemd/`. See [deploy/systemd/README.md](deploy/systemd/README.md).
 
 ### License Expiry Behavior
 
-- Checked at startup and at UTC midnight daily via a background watcher
-- Paid features are disabled at the next midnight tick on expiry — no restart required
+- Checked at startup and every five seconds by the live license monitor
+- Pgwire and MCP listeners stop when their entitlement is lost; the core ledger stays up
+- Replication is initialized at startup and requires a service restart to change
 - Free tier operates indefinitely with no license file
 
-**What happens to your data when a license lapses.** Nothing is locked. The ledger, hash chain, and all stored data remain readable and writable on the Free tier. Only paid features switch off: the pgwire listener, replication, MCP/AI features, `compliance-report`, HSM key-source setup and key rotation, and audit-log export beyond the tier window (Free 30 days, Starter 90 days). `vledger export`, `backup`, `restore`, `verify`, `reconcile`, and `audit-package` keep working on every tier. If you intend to leave VectorLedger, follow [DECOMMISSION.md](./DECOMMISSION.md) and finish the exports while the license is still active.
+**What happens to your data when a license lapses.** Nothing is locked. The ledger, hash chain, and all stored data remain readable and writable on the Free tier. Pgwire and MCP listeners stop within five seconds. Replication and startup-gated features (compliance reports, HSM key-source setup, key rotation) are evaluated at the next service start. Audit-log export falls back to the Free 30-day window. `vledger export`, `backup`, `restore`, `verify`, `reconcile`, and `audit-package` keep working on every tier. If you intend to leave VectorLedger, follow [DECOMMISSION.md](./DECOMMISSION.md) and finish the exports while the license is still active.
 
 Contact **pavon@vectorguardlabs.com** at least 30 days before expiry.
 

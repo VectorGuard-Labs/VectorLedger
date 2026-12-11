@@ -1,0 +1,27 @@
+[Unit]
+Description=VectorLedger ledger server (native TLS + PostgreSQL wire protocol)
+Documentation=file:///opt/vledger/OPERATIONS.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vledger
+Group=vledger
+EnvironmentFile=-/etc/vledger/vledger.env
+ExecStart=/opt/vledger/bin/vledger --data-dir /opt/vledger/data start \
+  --bind 127.0.0.1:5433 \
+  --pgwire \
+  --wal-sync-mode group_commit
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/vledger/data
+
+[Install]
+WantedBy=multi-user.target
