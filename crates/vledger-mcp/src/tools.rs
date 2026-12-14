@@ -23,6 +23,7 @@ use vledger_sql::{
     parser::parse_one,
     planner::LogicalPlanBuilder,
     result::{QueryResult, Value as LedgerValue},
+    AccessScope,
 };
 
 // ── Public entry point ────────────────────────────────────────────────────────
@@ -114,6 +115,7 @@ fn run_sql(sql: &str, ledger: &Arc<RwLock<LedgerStore>>, session: &Session) -> R
         .write()
         .map_err(|_| anyhow::anyhow!("Ledger lock poisoned"))?;
     Executor::with_proofs(&mut store)
+        .with_scope(AccessScope::from_option(session.domain_filter.clone()))
         .execute(plan)
         .map_err(|e| anyhow::anyhow!("Execution error: {e}"))
 }

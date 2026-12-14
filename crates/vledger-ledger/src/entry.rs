@@ -280,6 +280,64 @@ impl JournalEntry {
         buf
     }
 
+    /// Stable fingerprint of the caller-supplied payload.
+    ///
+    /// Unlike `content_hash`, this deliberately excludes volatile fields
+    /// (`id`, `sequence`, `posted_at`, `effective_at`, per-line random ids and
+    /// chain hashes) so that a retry built moments later from the same
+    /// business request compares equal.  Used to decide whether an
+    /// idempotency-key reuse is a safe retry or a conflicting payload.
+    pub fn payload_fingerprint(&self) -> [u8; 32] {
+        fn write_bytes(buf: &mut Vec<u8>, data: &[u8]) {
+            buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            buf.extend_from_slice(data);
+        }
+        fn write_opt_bytes(buf: &mut Vec<u8>, data: Option<&[u8]>) {
+            match data {
+                Some(d) => {
+                    buf.push(0x01);
+                    write_bytes(buf, d);
+                }
+                None => buf.push(0x00),
+            }
+        }
+
+        let mut buf = Vec::with_capacity(256);
+        // Descriptive fields (description, external_ref, metadata, line memo)
+        // are intentionally excluded: existing callers treat a repeated key
+        // as a retry even when the human-readable description differs.  What
+        // must match is the financial payload: tenant, reversal link, accounts,
+        // amounts, direction and currency.
+        write_bytes(&mut buf, self.domain.as_bytes());
+        match self.reverses_entry_id {
+            Some(id) => {
+                buf.extend_from_slice(id.as_bytes());
+                buf.push(0x01);
+            }
+            None => {
+                buf.extend_from_slice(&[0u8; 16]);
+                buf.push(0x00);
+            }
+        }
+        buf.extend_from_slice(&(self.lines.len() as u32).to_le_bytes());
+        let mut lines: Vec<&JournalLine> = self.lines.iter().collect();
+        lines.sort_by(|a, b| {
+            (a.account_id.as_bytes(), a.dr_cr as u8, a.amount.as_i64()).cmp(&(
+                b.account_id.as_bytes(),
+                b.dr_cr as u8,
+                b.amount.as_i64(),
+            ))
+        });
+        for line in lines {
+            buf.extend_from_slice(line.account_id.as_bytes());
+            buf.extend_from_slice(&line.amount.as_i64().to_le_bytes());
+            buf.push(line.dr_cr as u8);
+            write_bytes(&mut buf, line.currency_code.as_bytes());
+            write_opt_bytes(&mut buf, line.memo.as_deref().map(str::as_bytes));
+        }
+        hash_bytes(&buf)
+    }
+
     /// Pre-compute the content hash from the entry's own fields.
     ///
     /// This is the expensive BLAKE3 pass over `canonical_bytes()`.  It does

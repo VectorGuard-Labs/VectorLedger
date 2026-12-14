@@ -7,7 +7,7 @@
 // the queue state.
 #![allow(clippy::unwrap_used)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -25,11 +25,28 @@ fn same_principal(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
 
+/// Releases an in-flight approval claim when dropped.
+struct ApprovalClaim<'a> {
+    in_flight: &'a Mutex<HashSet<Uuid>>,
+    id: Uuid,
+}
+
+impl Drop for ApprovalClaim<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.in_flight.lock() {
+            set.remove(&self.id);
+        }
+    }
+}
+
 /// Four-eyes approval queue.  Thread-safe — wrap in `Arc` to share.
 pub struct FourEyesQueue {
     dir: PathBuf,
     /// In-memory index of all pending records (rebuilt from disk on open).
     pending: Mutex<HashMap<Uuid, ApprovalRecord>>,
+    /// Approvals currently being decided.  Claimed atomically before any
+    /// work is done so two approvers cannot both post the same entry.
+    in_flight: Mutex<HashSet<Uuid>>,
     /// Optional shared audit log — when `Some`, submit/approve/reject each
     /// write a corresponding `AuditEventKind` entry.
     audit_log: Option<std::sync::Arc<vledger_audit::AuditLog>>,
@@ -48,6 +65,7 @@ impl FourEyesQueue {
         Ok(Self {
             dir,
             pending: Mutex::new(pending),
+            in_flight: Mutex::new(HashSet::new()),
             audit_log: None,
         })
     }
@@ -148,6 +166,8 @@ impl FourEyesQueue {
             return Err(FourEyesError::SelfApproval(approver_id));
         }
 
+        let _claim = self.claim(approval_id)?;
+
         // Decode the entry bytes and post via the provided function
         let entry_bytes = hex::decode(&record.entry_payload_hex)
             .map_err(|e| FourEyesError::Serialisation(e.to_string()))?;
@@ -172,6 +192,22 @@ impl FourEyesQueue {
 
         info!(id = %approval_id, approver = %approver_id, "Four-eyes entry approved");
         Ok(record)
+    }
+
+    /// Atomically claim an approval for decision.
+    ///
+    /// Returns a guard that releases the claim when dropped.  A second
+    /// concurrent approver receives `ApprovalInProgress` instead of posting
+    /// the same entry twice.
+    fn claim(&self, id: Uuid) -> Result<ApprovalClaim<'_>, FourEyesError> {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+        if !in_flight.insert(id) {
+            return Err(FourEyesError::ApprovalInProgress(id));
+        }
+        Ok(ApprovalClaim {
+            in_flight: &self.in_flight,
+            id,
+        })
     }
 
     /// Reject a pending entry.  The entry is NOT posted to the ledger.

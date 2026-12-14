@@ -501,9 +501,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DEFECT (P0): idempotency keys are globally unique instead of scoped \
-                to a domain; domain B posting the same key as domain A silently \
-                returns domain A's sequence and drops domain B's entry"]
     fn idempotency_key_must_not_silently_drop_another_domains_entry() {
         let (_dir, mut store) = setup();
         let a_dr = store

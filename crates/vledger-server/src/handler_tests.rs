@@ -21,10 +21,10 @@ mod tests {
         executor::Executor,
         parser::parse_one,
         planner::{LogicalPlan, LogicalPlanBuilder},
+        AccessScope,
     };
 
     use crate::auth::{check_plan_privilege, Role, Session};
-    use crate::handler::apply_domain_filter;
 
     /// Ledger containing one entry in domain `tenant-a` and one in `tenant-b`.
     fn ledger_with_two_tenants() -> (TempDir, LedgerStore) {
@@ -76,12 +76,33 @@ mod tests {
             .len()
     }
 
+    fn scoped_rows(store: &mut LedgerStore, plan: LogicalPlan, domain: &str) -> usize {
+        Executor::new(store)
+            .with_scope(AccessScope::domain(domain))
+            .execute(plan)
+            .expect("execute")
+            .rows
+            .len()
+    }
+
+    fn scoped_result(
+        store: &mut LedgerStore,
+        plan: LogicalPlan,
+        domain: &str,
+    ) -> vledger_sql::result::QueryResult {
+        Executor::new(store)
+            .with_scope(AccessScope::domain(domain))
+            .execute(plan)
+            .expect("execute")
+    }
+
     fn session(role: Role) -> Session {
         Session {
             username: "test-user".into(),
             role,
             token: "test-token".into(),
             expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+            domain_filter: None,
         }
     }
 
@@ -90,97 +111,75 @@ mod tests {
     // ══════════════════════════════════════════════════════════════════════
 
     #[test]
-    fn domain_filter_is_injected_for_an_unfiltered_select() {
+    fn domain_scope_restricts_an_unfiltered_select() {
         let (_dir, mut store) = ledger_with_two_tenants();
-        let filtered = apply_domain_filter(plan("SELECT * FROM ledger"), Some("tenant-a".into()));
         assert_eq!(
-            row_count(&mut store, filtered),
+            scoped_rows(&mut store, plan("SELECT * FROM ledger"), "tenant-a"),
             1,
             "unfiltered SELECT must only return the restricted tenant's entry"
         );
     }
 
     #[test]
-    fn domain_filter_applies_to_ledger_lines_scan() {
+    fn domain_scope_applies_to_ledger_lines_scan() {
         let (_dir, mut store) = ledger_with_two_tenants();
-        let filtered =
-            apply_domain_filter(plan("SELECT * FROM ledger_lines"), Some("tenant-a".into()));
         // One journal line pair per entry.
         assert_eq!(
-            row_count(&mut store, filtered),
+            scoped_rows(&mut store, plan("SELECT * FROM ledger_lines"), "tenant-a"),
             2,
-            "ledger_lines scan must be domain-filtered"
+            "ledger_lines scan must be domain-scoped"
         );
     }
 
     #[test]
-    #[ignore = "DEFECT (P0): apply_domain_filter passes any non-ByDomain filter through \
-                unchanged, so a restricted user can read every tenant's rows by adding \
-                'WHERE status = ...' to their query"]
-    fn domain_filter_cannot_be_bypassed_with_a_status_predicate() {
+    fn domain_scope_cannot_be_bypassed_with_a_status_predicate() {
         let (_dir, mut store) = ledger_with_two_tenants();
-        let filtered = apply_domain_filter(
-            plan("SELECT * FROM ledger WHERE status = 'Posted'"),
-            Some("tenant-a".into()),
-        );
         assert_eq!(
-            row_count(&mut store, filtered),
+            scoped_rows(
+                &mut store,
+                plan("SELECT * FROM ledger WHERE status = 'Posted'"),
+                "tenant-a"
+            ),
             1,
             "status predicate must not disable tenant isolation"
         );
     }
 
     #[test]
-    #[ignore = "DEFECT (P0): apply_domain_filter passes any non-ByDomain filter through \
-                unchanged, so a restricted user can read every tenant's rows by adding \
-                'WHERE sequence = ...' to their query"]
-    fn domain_filter_cannot_be_bypassed_with_a_sequence_predicate() {
+    fn domain_scope_cannot_be_bypassed_with_a_sequence_predicate() {
         let (_dir, mut store) = ledger_with_two_tenants();
-        let filtered = apply_domain_filter(
-            plan("SELECT * FROM ledger WHERE sequence = 2"),
-            Some("tenant-a".into()),
-        );
-        let rows = row_count(&mut store, filtered);
         assert_eq!(
-            rows, 0,
+            scoped_rows(
+                &mut store,
+                plan("SELECT * FROM ledger WHERE sequence = 2"),
+                "tenant-a"
+            ),
+            0,
             "a tenant-a user must not be able to read tenant-b's sequence 2"
         );
     }
 
     #[test]
-    #[ignore = "DEFECT (P0): Aggregate plans are not passed through apply_domain_filter, \
-                so 'SELECT COUNT(*)' exposes cross-tenant volume to a restricted user"]
-    fn domain_filter_applies_to_aggregate_queries() {
+    fn domain_scope_applies_to_aggregate_queries() {
         let (_dir, mut store) = ledger_with_two_tenants();
-        let filtered =
-            apply_domain_filter(plan("SELECT COUNT(*) FROM ledger"), Some("tenant-a".into()));
-        assert_eq!(
-            row_count(&mut store, filtered),
-            1,
-            "aggregate plans must be domain-filtered (sanity: one row returned)"
-        );
-        let pruned =
-            apply_domain_filter(plan("SELECT COUNT(*) FROM ledger"), Some("tenant-a".into()));
-        let qr = Executor::new(&mut store).execute(pruned).expect("execute");
+        let qr = scoped_result(&mut store, plan("SELECT COUNT(*) FROM ledger"), "tenant-a");
         let count = qr.rows.first().and_then(|r| r.values.first()).cloned();
         assert_eq!(
-            format!("{count:?}"),
-            format!("{:?}", vledger_sql::result::Value::BigInt(1)),
+            count,
+            Some(vledger_sql::result::Value::BigInt(1)),
             "COUNT(*) must only see the restricted tenant's rows"
         );
     }
 
     #[test]
-    #[ignore = "DEFECT (P0): a LIMIT clause is planned as a wrapper node that \
-                apply_domain_filter leaves untouched, so the response is unfiltered"]
-    fn domain_filter_survives_a_limit_clause() {
+    fn domain_scope_survives_a_limit_clause() {
         let (_dir, mut store) = ledger_with_two_tenants();
-        let filtered = apply_domain_filter(
-            plan("SELECT * FROM ledger LIMIT 10"),
-            Some("tenant-a".into()),
-        );
         assert_eq!(
-            row_count(&mut store, filtered),
+            scoped_rows(
+                &mut store,
+                plan("SELECT * FROM ledger LIMIT 10"),
+                "tenant-a"
+            ),
             1,
             "LIMIT must not disable tenant isolation"
         );

@@ -461,8 +461,27 @@ fn verify_commit_signature(commit_record: &WalRecord) -> Result<(), WalError> {
         return Ok(());
     }
 
-    if payload.signature.len() != 64 || payload.signer_pubkey.len() != 32 {
-        return Ok(()); // malformed but non-zero — treat as unsigned legacy
+    // A non-zero public key means the writer intended this record to be
+    // signed.  A wrong-length signature or key is corruption or tampering,
+    // never a legacy unsigned record — refuse it rather than silently
+    // disabling signature verification.
+    if payload.signature.len() != 64 {
+        return Err(WalError::SignatureInvalid {
+            sequence: commit_record.header.sequence,
+            reason: format!(
+                "signature length {} is not 64 bytes",
+                payload.signature.len()
+            ),
+        });
+    }
+    if payload.signer_pubkey.len() != 32 {
+        return Err(WalError::SignatureInvalid {
+            sequence: commit_record.header.sequence,
+            reason: format!(
+                "signer_pubkey length {} is not 32 bytes",
+                payload.signer_pubkey.len()
+            ),
+        });
     }
 
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};

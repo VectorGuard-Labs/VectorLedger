@@ -592,6 +592,7 @@ where
     codec::write_messages(&mut writer, &greet).await?;
 
     let role = session.role;
+    let scope = vledger_sql::AccessScope::from_option(user_store.domain_filter(&session.username));
 
     // Per-connection transaction state.
     // VectorLedger entries are individually atomic (WAL-backed), so BEGIN/COMMIT/ROLLBACK
@@ -651,7 +652,7 @@ where
 
             FrontendMessage::Query(sql) => {
                 let responses =
-                    execute_query(&sql, &ledger, attach_proofs, role, &mut tx_status).await;
+                    execute_query(&sql, &ledger, attach_proofs, role, &scope, &mut tx_status).await;
                 codec::write_messages(&mut writer, &responses).await?;
             }
 
@@ -672,8 +673,15 @@ where
             }
 
             FrontendMessage::Execute { portal } => {
-                let responses =
-                    execute_query(&portal, &ledger, attach_proofs, role, &mut tx_status).await;
+                let responses = execute_query(
+                    &portal,
+                    &ledger,
+                    attach_proofs,
+                    role,
+                    &scope,
+                    &mut tx_status,
+                )
+                .await;
                 codec::write_messages(&mut writer, &responses).await?;
             }
 
@@ -698,6 +706,7 @@ async fn execute_query(
     ledger: &Arc<tokio::sync::RwLock<LedgerStore>>,
     attach_proofs: bool,
     role: Role,
+    scope: &vledger_sql::AccessScope,
     tx_status: &mut u8,
 ) -> Vec<Vec<u8>> {
     let sql = sql.trim();
@@ -891,13 +900,19 @@ async fn execute_query(
         LogicalPlan::PostEntry(_) | LogicalPlan::CreateAccount(_)
     ) {
         let mut ledger = ledger.write().await;
-        Executor::new(&mut ledger).execute(plan)
+        Executor::new(&mut ledger)
+            .with_scope(scope.clone())
+            .execute(plan)
     } else {
         let ledger = ledger.read().await;
         if attach_proofs {
-            ReadExecutor::with_proofs(&ledger).execute(plan)
+            ReadExecutor::with_proofs(&ledger)
+                .with_scope(scope.clone())
+                .execute(plan)
         } else {
-            ReadExecutor::new(&ledger).execute(plan)
+            ReadExecutor::new(&ledger)
+                .with_scope(scope.clone())
+                .execute(plan)
         }
     };
 

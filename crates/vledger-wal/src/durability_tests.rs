@@ -399,9 +399,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DEFECT (P0): verify_commit_signature() treats a malformed (non-64-byte) \
-                signature as an unsigned legacy record and returns Ok, so truncating the \
-                signature to 63 bytes disables signature verification entirely"]
     fn malformed_signature_length_must_not_be_accepted() {
         let (_dir, wal) = wal_dir();
         let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
@@ -429,9 +426,6 @@ mod tests {
     // ══════════════════════════════════════════════════════════════════════
 
     #[test]
-    #[ignore = "DEFECT (P0): WalWriter::open() resumes at EOF *after* the torn bytes and \
-                never truncates the torn tail, so every transaction committed after the \
-                restart following a tear is unreachable by recovery"]
     fn records_written_after_a_torn_tail_are_recoverable() {
         let (_dir, wal) = wal_dir();
         let seg;

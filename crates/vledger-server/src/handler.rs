@@ -45,6 +45,7 @@ use vledger_sql::{
     executor::{Executor, ReadExecutor},
     parser::parse_one,
     planner::{LogicalPlan, LogicalPlanBuilder},
+    AccessScope,
 };
 
 use crate::auth::{check_plan_privilege, Session, UserStore};
@@ -216,6 +217,7 @@ pub async fn handle_connection(
                         token: "no-auth".into(),
                         expires_at: std::time::SystemTime::now()
                             + std::time::Duration::from_secs(86400),
+                        domain_filter: None,
                     })
                 } else {
                     Err("authentication required — send \
@@ -383,11 +385,12 @@ async fn execute_sql(
         return Response::err(format!("Permission denied: {e}"));
     }
 
-    // ── Domain filter injection ────────────────────────────────────────────
-    // If the authenticated user has a domain_filter set, rewrite any
-    // scan plan to add an additional ByDomain filter so they can only
-    // see entries and accounts in their assigned domain.
-    let plan = apply_domain_filter(plan, user_store.domain_filter(&session.username));
+    // ── Tenant scope ───────────────────────────────────────────────────────
+    // The authenticated user's domain filter becomes an explicit access scope
+    // enforced by the executor on every scan, aggregate, join and write.  This
+    // is deny-by-default: a scoped executor cannot be bypassed with an extra
+    // WHERE predicate, LIMIT, aggregate or join.
+    let scope = AccessScope::from_option(user_store.domain_filter(&session.username));
 
     let attach = config.attach_proofs || with_proof;
 
@@ -431,9 +434,13 @@ async fn execute_sql(
         let (result, entry_bytes, segment) = run_with_timeout!(async {
             let mut guard = ledger.write().await;
             let exec_result = if attach {
-                Executor::with_proofs(&mut guard).execute(plan)
+                Executor::with_proofs(&mut guard)
+                    .with_scope(scope.clone())
+                    .execute(plan)
             } else {
-                Executor::new(&mut guard).execute(plan)
+                Executor::new(&mut guard)
+                    .with_scope(scope.clone())
+                    .execute(plan)
             };
             // Capture replication data while still holding the lock.
             let bytes = if exec_result.is_ok() && is_post_entry {
@@ -494,9 +501,13 @@ async fn execute_sql(
         let result = run_with_timeout!(async {
             let guard = ledger.read().await;
             if attach {
-                ReadExecutor::with_proofs(&guard).execute(plan)
+                ReadExecutor::with_proofs(&guard)
+                    .with_scope(scope.clone())
+                    .execute(plan)
             } else {
-                ReadExecutor::new(&guard).execute(plan)
+                ReadExecutor::new(&guard)
+                    .with_scope(scope.clone())
+                    .execute(plan)
             }
         });
         let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -580,76 +591,6 @@ async fn send(writer: &mut (impl AsyncWriteExt + Unpin), resp: Response) {
     if let Ok(mut json) = serde_json::to_string(&resp) {
         json.push('\n');
         let _ = writer.write_all(json.as_bytes()).await;
-    }
-}
-
-// ── Domain filter injection ───────────────────────────────────────────────────
-
-/// Rewrite a scan plan to add a `ByDomain` filter when the user has a
-/// `domain_filter` set.  This enforces per-user domain isolation at the
-/// query execution level.
-///
-/// Only `ScanEntries`, `ScanLedgerLines`, and `ScanAccounts` plans are
-/// affected.  Write plans, aggregates, joins, and constants are passed through
-/// unchanged — domain isolation on writes is enforced by the ledger's own
-/// domain field on entries and accounts.
-fn apply_domain_filter(plan: LogicalPlan, domain: Option<String>) -> LogicalPlan {
-    use vledger_sql::planner::EntryFilter;
-    let d = match domain {
-        Some(d) if !d.is_empty() => d,
-        _ => return plan, // no filter — pass through
-    };
-    match plan {
-        LogicalPlan::ScanEntries {
-            filter,
-            projections,
-            limit,
-        } => {
-            // Only inject if no existing domain filter already present.
-            let filter = match filter {
-                Some(EntryFilter::ByDomain(_)) => Some(EntryFilter::ByDomain(d)),
-                Some(other) => Some(other), // respect explicit user filter
-                None => Some(EntryFilter::ByDomain(d)),
-            };
-            LogicalPlan::ScanEntries {
-                filter,
-                projections,
-                limit,
-            }
-        }
-        LogicalPlan::ScanLedgerLines {
-            filter,
-            projections,
-            limit,
-        } => {
-            let filter = match filter {
-                Some(EntryFilter::ByDomain(_)) => Some(EntryFilter::ByDomain(d)),
-                Some(other) => Some(other),
-                None => Some(EntryFilter::ByDomain(d)),
-            };
-            LogicalPlan::ScanLedgerLines {
-                filter,
-                projections,
-                limit,
-            }
-        }
-        LogicalPlan::ScanAccounts {
-            filter,
-            projections,
-            limit,
-        } => {
-            let filter = match filter {
-                Some(EntryFilter::ByDomain(_)) => Some(EntryFilter::ByDomain(d)),
-                Some(other) => Some(other),
-                None => Some(EntryFilter::ByDomain(d)),
-            };
-            LogicalPlan::ScanAccounts {
-                filter,
-                projections,
-                limit,
-            }
-        }
-        other => other,
     }
 }
 

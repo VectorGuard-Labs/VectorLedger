@@ -20,6 +20,7 @@ use vledger_ledger::{Account, AccountType, Amount, JournalEntryBuilder, LedgerSt
 use crate::error::SqlError;
 use crate::planner::{AccountSpec, AggFn, EntryFilter, EntrySpec, LogicalPlan};
 use crate::result::{LeafProof, MerkleProof, ProofStep, QueryResult, Row, Value};
+use crate::scope::AccessScope;
 
 // ── ReadExecutor — immutable borrow, all read-only plans ─────────────────────
 
@@ -31,6 +32,8 @@ pub struct ReadExecutor<'a> {
     ledger: &'a LedgerStore,
     /// When `true`, every SELECT attaches a Merkle proof to the result.
     pub attach_proofs: bool,
+    /// Tenant boundary enforced on every read.
+    scope: AccessScope,
 }
 
 impl<'a> ReadExecutor<'a> {
@@ -38,6 +41,7 @@ impl<'a> ReadExecutor<'a> {
         Self {
             ledger,
             attach_proofs: false,
+            scope: AccessScope::Unrestricted,
         }
     }
 
@@ -45,6 +49,33 @@ impl<'a> ReadExecutor<'a> {
         Self {
             ledger,
             attach_proofs: true,
+            scope: AccessScope::Unrestricted,
+        }
+    }
+
+    /// Apply an explicit tenant scope to this executor.
+    pub fn with_scope(mut self, scope: AccessScope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    /// True when `entry` is visible under the current scope.
+    fn entry_allowed(&self, entry: &vledger_ledger::JournalEntry) -> bool {
+        self.scope.allows_domain(&entry.domain)
+    }
+
+    /// Retain only entries inside the tenant scope.
+    fn scope_entries(
+        &self,
+        entries: Vec<vledger_ledger::JournalEntry>,
+    ) -> Vec<vledger_ledger::JournalEntry> {
+        if self.scope.is_restricted() {
+            entries
+                .into_iter()
+                .filter(|e| self.entry_allowed(e))
+                .collect()
+        } else {
+            entries
         }
     }
 
@@ -136,7 +167,7 @@ impl<'a> ReadExecutor<'a> {
                 };
             return Self::build_scan_entries_result(
                 cols,
-                matched,
+                self.scope_entries(matched),
                 true, // point lookup — no cap
                 None,
                 self.attach_proofs,
@@ -154,7 +185,7 @@ impl<'a> ReadExecutor<'a> {
             matched.sort_by_key(|e| e.sequence);
             return Self::build_scan_entries_result(
                 cols,
-                matched,
+                self.scope_entries(matched),
                 true, // point lookups — no cap
                 None,
                 self.attach_proofs,
@@ -165,7 +196,11 @@ impl<'a> ReadExecutor<'a> {
         // ByDomain: SQLite index scan.
         if let Some(EntryFilter::ByDomain(domain)) = &filter {
             let limit = explicit_limit.unwrap_or(Self::DEFAULT_SCAN_LIMIT);
-            let matched = self.ledger.entries_by_domain_limited(domain, limit);
+            let matched = if self.scope.is_restricted() && !self.scope.allows_domain(domain) {
+                Vec::new()
+            } else {
+                self.ledger.entries_by_domain_limited(domain, limit)
+            };
             let cap_applied = explicit_limit.is_none() && matched.len() == limit;
             return Self::build_scan_entries_result(
                 cols,
@@ -180,7 +215,9 @@ impl<'a> ReadExecutor<'a> {
         // ByStatus: SQLite index scan.
         if let Some(EntryFilter::ByStatus(status)) = &filter {
             let limit = explicit_limit.unwrap_or(Self::DEFAULT_SCAN_LIMIT);
-            let matched = self.ledger.entries_by_status_limited(status, limit);
+            let matched =
+                self.ledger
+                    .entries_by_status_in_domain(status, limit, self.scope.domain_name());
             let cap_applied = explicit_limit.is_none() && matched.len() == limit;
             return Self::build_scan_entries_result(
                 cols,
@@ -194,7 +231,7 @@ impl<'a> ReadExecutor<'a> {
 
         // ByExternalRef: SQLite index scan.
         if let Some(EntryFilter::ByExternalRef(r)) = &filter {
-            let matched = self.ledger.entries_by_external_ref(r);
+            let matched = self.scope_entries(self.ledger.entries_by_external_ref(r));
             return Self::build_scan_entries_result(
                 cols,
                 matched,
@@ -208,7 +245,7 @@ impl<'a> ReadExecutor<'a> {
         // ByMetadataSearch: FTS5 indexed search — fast regardless of ledger size.
         if let Some(EntryFilter::ByMetadataSearch(query)) = &filter {
             let limit = explicit_limit.unwrap_or(Self::DEFAULT_SCAN_LIMIT);
-            let matched = self.ledger.search_metadata(query, limit);
+            let matched = self.scope_entries(self.ledger.search_metadata(query, limit));
             return Self::build_scan_entries_result(
                 cols,
                 matched,
@@ -227,6 +264,9 @@ impl<'a> ReadExecutor<'a> {
             let _ = self.ledger.stream_entries(|entry| {
                 if matched.len() >= result_limit {
                     return Err(vledger_ledger::LedgerError::Serialization("limit".into()));
+                }
+                if !self.entry_allowed(&entry) {
+                    return Ok(());
                 }
                 if entry
                     .metadata
@@ -257,6 +297,9 @@ impl<'a> ReadExecutor<'a> {
                 if matched.len() >= result_limit {
                     return Err(vledger_ledger::LedgerError::Serialization("limit".into()));
                 }
+                if !self.entry_allowed(&entry) {
+                    return Ok(());
+                }
                 if entry
                     .metadata
                     .as_deref()
@@ -283,7 +326,7 @@ impl<'a> ReadExecutor<'a> {
             let result_limit = explicit_limit.unwrap_or(Self::DEFAULT_SCAN_LIMIT);
             let mut matched: Vec<vledger_ledger::JournalEntry> = Vec::new();
             self.ledger.stream_entries(|entry| {
-                if entry_matches_values(&entry, column, values)? {
+                if self.entry_allowed(&entry) && entry_matches_values(&entry, column, values)? {
                     matched.push(entry);
                     if matched.len() >= result_limit {
                         return Err(vledger_ledger::LedgerError::Serialization("limit".into()));
@@ -303,7 +346,10 @@ impl<'a> ReadExecutor<'a> {
 
         // ── Full scan fallback (None) — paginated via SQLite ─────────────
         let limit = explicit_limit.unwrap_or(Self::DEFAULT_SCAN_LIMIT);
-        let matched = self.ledger.entries_scan(limit);
+        let matched = match self.scope.domain_name() {
+            Some(domain) => self.ledger.entries_by_domain_limited(domain, limit),
+            None => self.ledger.entries_scan(limit),
+        };
         let cap_applied = explicit_limit.is_none() && matched.len() == limit;
 
         Self::build_scan_entries_result(
@@ -435,7 +481,7 @@ impl<'a> ReadExecutor<'a> {
                 };
             return Self::build_scan_ledger_lines_result(
                 cols,
-                matched,
+                self.scope_entries(matched),
                 &filter,
                 false,
                 explicit_limit,
@@ -451,7 +497,7 @@ impl<'a> ReadExecutor<'a> {
             matched.sort_by_key(|e| e.sequence);
             return Self::build_scan_ledger_lines_result(
                 cols,
-                matched,
+                self.scope_entries(matched),
                 &filter,
                 false,
                 explicit_limit,
@@ -461,7 +507,11 @@ impl<'a> ReadExecutor<'a> {
         // ByDomain: SQLite index scan.
         if let Some(EntryFilter::ByDomain(domain)) = &filter {
             let limit = explicit_limit.unwrap_or(Self::DEFAULT_SCAN_LIMIT);
-            let matched = self.ledger.entries_by_domain_limited(domain, limit);
+            let matched = if self.scope.is_restricted() && !self.scope.allows_domain(domain) {
+                Vec::new()
+            } else {
+                self.ledger.entries_by_domain_limited(domain, limit)
+            };
             let cap_applied = explicit_limit.is_none() && matched.len() == limit;
             return Self::build_scan_ledger_lines_result(
                 cols,
@@ -475,7 +525,9 @@ impl<'a> ReadExecutor<'a> {
         // ByStatus: SQLite index scan.
         if let Some(EntryFilter::ByStatus(status)) = &filter {
             let limit = explicit_limit.unwrap_or(Self::DEFAULT_SCAN_LIMIT);
-            let matched = self.ledger.entries_by_status_limited(status, limit);
+            let matched =
+                self.ledger
+                    .entries_by_status_in_domain(status, limit, self.scope.domain_name());
             let cap_applied = explicit_limit.is_none() && matched.len() == limit;
             return Self::build_scan_ledger_lines_result(
                 cols,
@@ -491,7 +543,7 @@ impl<'a> ReadExecutor<'a> {
             let matched = self.ledger.entries_by_external_ref(r);
             return Self::build_scan_ledger_lines_result(
                 cols,
-                matched,
+                self.scope_entries(matched),
                 &filter,
                 false,
                 explicit_limit,
@@ -504,7 +556,7 @@ impl<'a> ReadExecutor<'a> {
             let matched = self.ledger.search_metadata(query, limit);
             return Self::build_scan_ledger_lines_result(
                 cols,
-                matched,
+                self.scope_entries(matched),
                 &filter,
                 false,
                 explicit_limit,
@@ -520,6 +572,9 @@ impl<'a> ReadExecutor<'a> {
                 if matched.len() >= result_limit {
                     return Err(vledger_ledger::LedgerError::Serialization("limit".into()));
                 }
+                if !self.entry_allowed(&entry) {
+                    return Ok(());
+                }
                 if entry
                     .metadata
                     .as_deref()
@@ -532,7 +587,7 @@ impl<'a> ReadExecutor<'a> {
             });
             return Self::build_scan_ledger_lines_result(
                 cols,
-                matched,
+                self.scope_entries(matched),
                 &filter,
                 false,
                 explicit_limit,
@@ -548,6 +603,9 @@ impl<'a> ReadExecutor<'a> {
                 if matched.len() >= result_limit {
                     return Err(vledger_ledger::LedgerError::Serialization("limit".into()));
                 }
+                if !self.entry_allowed(&entry) {
+                    return Ok(());
+                }
                 if entry
                     .metadata
                     .as_deref()
@@ -560,7 +618,7 @@ impl<'a> ReadExecutor<'a> {
             });
             return Self::build_scan_ledger_lines_result(
                 cols,
-                matched,
+                self.scope_entries(matched),
                 &filter,
                 false,
                 explicit_limit,
@@ -572,14 +630,14 @@ impl<'a> ReadExecutor<'a> {
         if let Some(EntryFilter::ByValueIn { column, values }) = &filter {
             let mut matched: Vec<vledger_ledger::JournalEntry> = Vec::new();
             self.ledger.stream_entries(|entry| {
-                if entry_matches_values(&entry, column, values)? {
+                if self.entry_allowed(&entry) && entry_matches_values(&entry, column, values)? {
                     matched.push(entry);
                 }
                 Ok(())
             })?;
             return Self::build_scan_ledger_lines_result(
                 cols,
-                matched,
+                self.scope_entries(matched),
                 &filter,
                 false,
                 explicit_limit,
@@ -588,9 +646,18 @@ impl<'a> ReadExecutor<'a> {
 
         // ── Full scan fallback (None / ByDrCr) ───────────────────────────
         let limit = explicit_limit.unwrap_or(Self::DEFAULT_SCAN_LIMIT);
-        let matched = self.ledger.entries_scan(limit);
+        let matched = match self.scope.domain_name() {
+            Some(domain) => self.ledger.entries_by_domain_limited(domain, limit),
+            None => self.ledger.entries_scan(limit),
+        };
         let cap_applied = explicit_limit.is_none() && matched.len() == limit;
-        Self::build_scan_ledger_lines_result(cols, matched, &filter, cap_applied, explicit_limit)
+        Self::build_scan_ledger_lines_result(
+            cols,
+            self.scope_entries(matched),
+            &filter,
+            cap_applied,
+            explicit_limit,
+        )
     }
 
     /// Shared row-builder for `exec_scan_ledger_lines`.
@@ -713,6 +780,7 @@ impl<'a> ReadExecutor<'a> {
                 Some(EntryFilter::ByDomain(d)) => &a.domain == d,
                 _ => false,
             })
+            .filter(|a| self.scope.allows_domain(&a.domain))
             .map(|a| {
                 let bal = self.ledger.balance(&a.id);
                 Row::new(
@@ -821,6 +889,9 @@ impl<'a> ReadExecutor<'a> {
         ];
         match self.ledger.get_entry_by_sequence(sequence) {
             None => Ok(QueryResult::empty(format!(
+                "entry with sequence {sequence} not found"
+            ))),
+            Some(entry) if !self.entry_allowed(&entry) => Ok(QueryResult::empty(format!(
                 "entry with sequence {sequence} not found"
             ))),
             Some(entry) => {
@@ -1117,13 +1188,15 @@ impl<'a> ReadExecutor<'a> {
 
     fn resolve_account(&self, account_ref: &str) -> Result<Uuid, SqlError> {
         if let Ok(id) = Uuid::parse_str(account_ref) {
-            if self.ledger.get_account(&id).is_some() {
-                return Ok(id);
+            if let Some(account) = self.ledger.get_account(&id) {
+                if self.scope.allows_domain(&account.domain) {
+                    return Ok(id);
+                }
             }
         }
         self.ledger
             .all_accounts()
-            .find(|a| a.code == account_ref)
+            .find(|a| a.code == account_ref && self.scope.allows_domain(&a.domain))
             .map(|a| a.id)
             .ok_or_else(|| SqlError::Execution(format!("account '{account_ref}' not found")))
     }
@@ -1138,6 +1211,7 @@ impl<'a> ReadExecutor<'a> {
 pub struct Executor<'a> {
     ledger: &'a mut LedgerStore,
     pub attach_proofs: bool,
+    scope: AccessScope,
 }
 
 impl<'a> Executor<'a> {
@@ -1145,6 +1219,7 @@ impl<'a> Executor<'a> {
         Self {
             ledger,
             attach_proofs: false,
+            scope: AccessScope::Unrestricted,
         }
     }
 
@@ -1152,7 +1227,14 @@ impl<'a> Executor<'a> {
         Self {
             ledger,
             attach_proofs: true,
+            scope: AccessScope::Unrestricted,
         }
+    }
+
+    /// Apply an explicit tenant scope to this executor.
+    pub fn with_scope(mut self, scope: AccessScope) -> Self {
+        self.scope = scope;
+        self
     }
 
     /// Execute any `LogicalPlan`.
@@ -1175,6 +1257,7 @@ impl<'a> Executor<'a> {
                 let reader = ReadExecutor {
                     ledger: self.ledger,
                     attach_proofs: self.attach_proofs,
+                    scope: self.scope.clone(),
                 };
                 reader.execute(read_plan)
             }
@@ -1186,6 +1269,13 @@ impl<'a> Executor<'a> {
     fn exec_post_entry(&mut self, spec: EntrySpec) -> Result<QueryResult, SqlError> {
         let debit_id = self.resolve_account(&spec.debit_account)?;
         let credit_id = self.resolve_account(&spec.credit_account)?;
+
+        if !self.scope.allows_domain(&spec.domain) {
+            return Err(SqlError::Execution(format!(
+                "tenant scope does not permit writing to domain '{}'",
+                spec.domain
+            )));
+        }
 
         let amount = Amount::new(spec.amount).ok_or_else(|| SqlError::InvalidValue {
             field: "amount".into(),
@@ -1241,6 +1331,12 @@ impl<'a> Executor<'a> {
     // ── INSERT INTO accounts ──────────────────────────────────────────────
 
     fn exec_create_account(&mut self, spec: AccountSpec) -> Result<QueryResult, SqlError> {
+        if !self.scope.allows_domain(&spec.domain) {
+            return Err(SqlError::Execution(format!(
+                "tenant scope does not permit creating an account in domain '{}'",
+                spec.domain
+            )));
+        }
         let acct_type = parse_account_type(&spec.account_type)?;
         let acct = Account::new(
             &spec.code,
@@ -1311,13 +1407,15 @@ impl<'a> Executor<'a> {
 
     fn resolve_account(&self, account_ref: &str) -> Result<Uuid, SqlError> {
         if let Ok(id) = Uuid::parse_str(account_ref) {
-            if self.ledger.get_account(&id).is_some() {
-                return Ok(id);
+            if let Some(account) = self.ledger.get_account(&id) {
+                if self.scope.allows_domain(&account.domain) {
+                    return Ok(id);
+                }
             }
         }
         self.ledger
             .all_accounts()
-            .find(|a| a.code == account_ref)
+            .find(|a| a.code == account_ref && self.scope.allows_domain(&a.domain))
             .map(|a| a.id)
             .ok_or_else(|| SqlError::Execution(format!("account '{account_ref}' not found")))
     }
@@ -1415,6 +1513,38 @@ fn compute_aggregate(func: AggFn, col_idx: Option<usize>, rows: &[&Row]) -> Valu
             }
         }
     }
+}
+
+/// Match a journal entry against a generic `column IN (values)` predicate.
+///
+/// Unknown columns are rejected rather than treated as `true`: a typo or an
+/// unsupported predicate must fail closed, never expose all rows.
+fn entry_matches_values(
+    entry: &vledger_ledger::JournalEntry,
+    column: &str,
+    values: &[String],
+) -> Result<bool, vledger_ledger::LedgerError> {
+    let any = |f: &dyn Fn(&str) -> bool| values.iter().any(|v| f(v));
+    let matched = match column {
+        "sequence" => any(&|v| v.parse::<u64>().ok() == Some(entry.sequence)),
+        "id" => any(&|v| v == entry.id.to_string()),
+        "status" => any(&|v| format!("{:?}", entry.status).eq_ignore_ascii_case(v)),
+        "description" => any(&|v| v == entry.description),
+        "domain" => any(&|v| v == entry.domain),
+        "external_ref" => any(&|v| {
+            entry
+                .external_ref
+                .as_deref()
+                .map(|r| r == v)
+                .unwrap_or(false)
+        }),
+        other => {
+            return Err(vledger_ledger::LedgerError::Serialization(format!(
+                "unknown column '{other}' in IN predicate"
+            )))
+        }
+    };
+    Ok(matched)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1634,36 +1764,4 @@ mod tests {
         let result = ReadExecutor::new(&ledger).execute(plan);
         assert!(result.is_err());
     }
-}
-
-/// Match a journal entry against a generic `column IN (values)` predicate.
-///
-/// Unknown columns are rejected rather than treated as `true`: a typo or an
-/// unsupported predicate must fail closed, never expose all rows.
-fn entry_matches_values(
-    entry: &vledger_ledger::JournalEntry,
-    column: &str,
-    values: &[String],
-) -> Result<bool, vledger_ledger::LedgerError> {
-    let any = |f: &dyn Fn(&str) -> bool| values.iter().any(|v| f(v));
-    let matched = match column {
-        "sequence" => any(&|v| v.parse::<u64>().ok() == Some(entry.sequence)),
-        "id" => any(&|v| v == entry.id.to_string()),
-        "status" => any(&|v| format!("{:?}", entry.status).eq_ignore_ascii_case(v)),
-        "description" => any(&|v| v == entry.description),
-        "domain" => any(&|v| v == entry.domain),
-        "external_ref" => any(&|v| {
-            entry
-                .external_ref
-                .as_deref()
-                .map(|r| r == v)
-                .unwrap_or(false)
-        }),
-        other => {
-            return Err(vledger_ledger::LedgerError::Serialization(format!(
-                "unknown column '{other}' in IN predicate"
-            )))
-        }
-    };
-    Ok(matched)
 }

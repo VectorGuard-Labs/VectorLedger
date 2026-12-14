@@ -226,6 +226,31 @@ impl WalWriter {
             let last_idx = *existing.last().unwrap();
             let path = wal_dir.join(crate::segment::segment_filename(last_idx));
             info!(segment = last_idx, "Resuming WAL from existing segment");
+
+            // A crash mid-write leaves a torn tail.  Recovery stops at that
+            // point, so the writer must physically truncate it before
+            // appending — otherwise every record written after the restart
+            // sits behind bytes that recovery will never skip.
+            if let Some(valid_end) =
+                crate::reader::scan_valid_end_in_segment(&path, last_idx, master_key.as_ref())?
+            {
+                if valid_end > 0 {
+                    let len = std::fs::metadata(&path)?.len();
+                    if len > valid_end {
+                        warn!(
+                            segment = last_idx,
+                            len,
+                            valid_end,
+                            discarded = len - valid_end,
+                            "Truncating torn WAL tail before resuming"
+                        );
+                        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+                        file.set_len(valid_end)?;
+                        file.sync_all()?;
+                    }
+                }
+            }
+
             let seg = Segment::open(path, last_idx, segment_max_size, false)?;
             // Scan only the last segment for the last sequence number.
             // The full sequence is rebuilt during WAL replay — we only need

@@ -22,9 +22,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DEFECT (P0): FourEyesQueue::approve() has a TOCTOU race — the pending \
-                lookup, post_fn call and removal are not atomic, so two concurrent \
-                approvers both post the same entry"]
     fn two_concurrent_approvals_post_the_entry_exactly_once() {
         let (_dir, q) = queue();
         let q = Arc::new(q);

@@ -19,6 +19,9 @@ pub enum FourEyesError {
     #[error("Ledger post failed: {0}")]
     PostFailed(String),
 
+    #[error("Approval {0} is already being decided by another approver")]
+    ApprovalInProgress(Uuid),
+
     #[error("Serialisation error: {0}")]
     Serialisation(String),
 }

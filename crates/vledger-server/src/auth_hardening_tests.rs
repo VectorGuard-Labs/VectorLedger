@@ -123,6 +123,7 @@ mod tests {
     #[test]
     fn session_is_expired_reflects_the_deadline() {
         let base = Session {
+            domain_filter: None,
             username: "u".into(),
             role: Role::ReadOnly,
             token: "t".into(),
@@ -131,6 +132,7 @@ mod tests {
         assert!(base.is_expired(), "a past deadline must report expired");
 
         let future = Session {
+            domain_filter: None,
             expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(60),
             ..base
         };

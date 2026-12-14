@@ -141,6 +141,10 @@ pub struct Session {
     pub role: Role,
     pub token: String,
     pub expires_at: SystemTime,
+    /// Tenant boundary resolved at authentication time, if the account is
+    /// restricted to a single domain.  All query executors use this to scope
+    /// reads and writes.
+    pub domain_filter: Option<String>,
 }
 
 impl Session {
@@ -399,6 +403,7 @@ impl UserStore {
                             role: user.role,
                             token: token.clone(),
                             expires_at: expires,
+                            domain_filter: user.domain_filter.clone(),
                         };
 
                         // ── Lazy rehash ───────────────────────────────────

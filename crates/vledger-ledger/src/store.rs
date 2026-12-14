@@ -449,7 +449,11 @@ impl LedgerStore {
 
         // 2. Idempotency check — delegate to SQLite index.
         if let Some(ref key) = entry.idempotency_key {
-            if self.entry_db.idempotency_key_exists(key).unwrap_or(false) {
+            if self
+                .entry_db
+                .idempotency_key_exists(&entry.domain, key)
+                .unwrap_or(false)
+            {
                 // Already imported — return the sequence as a sentinel 0 to signal skip.
                 return Ok(0);
             }
@@ -901,50 +905,6 @@ impl LedgerStore {
         self.accounts.insert(account.id, account);
     }
 
-    /// Apply a journal entry to in-memory state and SQLite index (idempotent).
-    fn apply_entry(&mut self, entry: JournalEntry) {
-        // Advance sequence counter past replayed entries
-        if entry.sequence >= self.next_sequence.load(Ordering::SeqCst) {
-            self.next_sequence
-                .store(entry.sequence + 1, Ordering::SeqCst);
-        }
-        // Advance chain tip
-        self.last_chain_hash = entry.chain_hash;
-        // Update running balance cache.
-        // Only Posted and Reversal entries affect balances — skip others.
-        let affects_balance = matches!(entry.status, EntryStatus::Posted | EntryStatus::Reversal);
-        for line in &entry.lines {
-            if affects_balance {
-                self.update_balance_cache(line.account_id, line.amount.as_i128(), line.dr_cr);
-            }
-        }
-
-        // Write to SQLite index — INSERT OR IGNORE so replay is idempotent.
-        // Log but don't panic on SQLite errors during replay; the WAL remains
-        // the authoritative source of truth.
-        if let Err(e) = self.entry_db.ensure_account_entries_table() {
-            warn!("entry_db ensure_account_entries_table: {e}");
-        }
-        if let Err(e) = self.entry_db.insert(&entry) {
-            warn!(sequence = entry.sequence, "entry_db insert failed: {e}");
-        } else {
-            for line in &entry.lines {
-                if let Err(e) = self
-                    .entry_db
-                    .insert_account_entry(&line.account_id, entry.sequence)
-                {
-                    warn!(
-                        sequence = entry.sequence,
-                        "entry_db insert_account_entry failed: {e}"
-                    );
-                }
-            }
-        }
-
-        // Advance entry page cursor (used by persist_row).
-        self.next_entry_page += 1;
-    }
-
     /// Update the running balance cache for a single account/line.
     ///
     /// The cache stores the *signed* balance in the account's normal-balance
@@ -1154,14 +1114,21 @@ impl LedgerStore {
         // 2. Idempotency check — SQLite index lookup (O(1) via idx_entries_idem_key).
         //    The in-memory HashSet has been removed; SQLite is the sole source of truth.
         if let Some(ref key) = entry.idempotency_key {
-            if self.entry_db.idempotency_key_exists(key).unwrap_or(false) {
-                warn!(key, "Idempotency key already posted");
-                let seq = self
-                    .entry_db
-                    .sequence_for_idempotency_key(key)
-                    .unwrap_or(None)
-                    .unwrap_or(0);
-                return Ok(seq);
+            if let Some(existing) = self
+                .entry_db
+                .entry_for_idempotency_key(&entry.domain, key)
+                .unwrap_or(None)
+            {
+                if existing.payload_fingerprint() == entry.payload_fingerprint() {
+                    // Safe retry of the same business request — return the
+                    // sequence that was already committed.
+                    return Ok(existing.sequence);
+                }
+                return Err(LedgerError::IdempotencyConflict(format!(
+                    "key '{key}' was already used in domain '{}' with a different payload \
+                     (sequence {})",
+                    entry.domain, existing.sequence
+                )));
             }
         }
 
@@ -1616,6 +1583,23 @@ impl LedgerStore {
         let normalised = Self::normalise_status(status);
         self.entry_db
             .scan_by_status(&normalised, limit, 0)
+            .unwrap_or_default()
+    }
+
+    /// Return entries matching `status` and, when supplied, `domain`.
+    ///
+    /// Both predicates are applied in SQLite before the limit, so a scoped
+    /// caller gets a full page of own-tenant rows rather than a page of
+    /// another tenant's rows that are discarded afterwards.
+    pub fn entries_by_status_in_domain(
+        &self,
+        status: &str,
+        limit: usize,
+        domain: Option<&str>,
+    ) -> Vec<JournalEntry> {
+        let normalised = Self::normalise_status(status);
+        self.entry_db
+            .scan(domain, Some(&normalised), limit, 0)
             .unwrap_or_default()
     }
 

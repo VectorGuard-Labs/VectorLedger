@@ -17,8 +17,10 @@
 //!     status          TEXT    NOT NULL,
 //!     domain          TEXT    NOT NULL,
 //!     external_ref    TEXT,
-//!     idempotency_key TEXT    UNIQUE,   -- NULL allowed (many entries have none);
-//!                                       -- each non-NULL value must be unique.
+//!     idempotency_key TEXT,             -- NULL allowed (many entries have none);
+//!                                       -- UNIQUE(domain, idempotency_key):
+//!                                       -- the same key may be reused by
+//!                                       -- different tenants.
 //!                                       -- Enforced at both the application layer
 //!                                       -- (post_entry idempotency check) and the
 //!                                       -- database layer (this constraint).
@@ -31,8 +33,8 @@
 //! CREATE INDEX idx_entries_domain       ON entries(domain);
 //! CREATE INDEX idx_entries_status       ON entries(status);
 //! CREATE INDEX idx_entries_external_ref ON entries(external_ref);
-//! -- No separate idx_entries_idem_key needed: the UNIQUE constraint
-//! -- creates an implicit index on idempotency_key automatically.
+//! -- No separate idempotency index needed: UNIQUE(domain, idempotency_key)
+//! -- creates an implicit composite index automatically.
 //! ```
 //!
 //! ## Schema versioning
@@ -43,6 +45,8 @@
 //! |---|---|
 //! | 0 | Original schema (no UNIQUE constraint on idempotency_key) |
 //! | 1 | Added `UNIQUE(idempotency_key)` via table recreation (v1.5.7) |
+//! | 2 | CHECK constraints + append-only triggers |
+//! | 3 | Scoped idempotency: `UNIQUE(domain, idempotency_key)` |
 //!
 //! `apply_schema_migrations()` is called at every `open_with_mode` invocation
 //! and is idempotent — safe to run on a database already at the current version.
@@ -100,7 +104,8 @@ pub struct EntryDb {
 /// | 0 | Original schema |
 /// | 1 | Added UNIQUE(idempotency_key) |
 /// | 2 | Added CHECK constraints + append-only triggers (Fix #41) |
-const CURRENT_SCHEMA_VERSION: i64 = 2;
+/// | 3 | Scoped idempotency: `UNIQUE(domain, idempotency_key)` |
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 /// Apply any pending schema migrations to `conn`.
 ///
@@ -314,6 +319,91 @@ fn apply_schema_migrations(conn: &Connection) -> Result<(), LedgerError> {
         }
     }
 
+    // ── Migration 2 → 3: scope idempotency keys to a domain ───────────────
+    //
+    // A global UNIQUE(idempotency_key) lets one tenant's key silently swallow
+    // another tenant's entry.  Idempotency is a *per-tenant* concept, so the
+    // constraint becomes UNIQUE(domain, idempotency_key).
+    if version < 3 {
+        let table_exists: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='entries'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0;
+
+        if table_exists {
+            conn.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 BEGIN;
+
+                 ALTER TABLE entries RENAME TO entries_v2;
+
+                 CREATE TABLE entries (
+                     sequence        INTEGER PRIMARY KEY
+                                     CHECK (sequence > 0),
+                     id              TEXT    NOT NULL,
+                     status          TEXT    NOT NULL
+                                     CHECK (status IN (
+                                         'Posted','Reversed','Reversal',
+                                         'Pending','Settled','Failed',
+                                         'PendingApproval','Rejected'
+                                     )),
+                     domain          TEXT    NOT NULL,
+                     external_ref    TEXT,
+                     idempotency_key TEXT,
+                     content_hash    TEXT    NOT NULL
+                                     CHECK (length(content_hash) = 64),
+                     chain_hash      TEXT    NOT NULL
+                                     CHECK (length(chain_hash) = 64),
+                     effective_at    TEXT    NOT NULL,
+                     posted_at       TEXT    NOT NULL,
+                     data            BLOB    NOT NULL,
+                     UNIQUE(domain, idempotency_key)
+                 );
+
+                 INSERT INTO entries
+                     SELECT sequence, id, status, domain, external_ref,
+                            idempotency_key, content_hash, chain_hash,
+                            effective_at, posted_at, data
+                     FROM entries_v2;
+
+                 DROP TABLE entries_v2;
+
+                 CREATE INDEX IF NOT EXISTS idx_entries_domain
+                     ON entries(domain);
+                 CREATE INDEX IF NOT EXISTS idx_entries_status
+                     ON entries(status);
+                 CREATE INDEX IF NOT EXISTS idx_entries_external_ref
+                     ON entries(external_ref) WHERE external_ref IS NOT NULL;
+
+                 CREATE TRIGGER IF NOT EXISTS entries_no_update
+                     BEFORE UPDATE ON entries
+                     BEGIN
+                         SELECT RAISE(ABORT,
+                             'entries table is append-only: UPDATE is not permitted');
+                     END;
+
+                 CREATE TRIGGER IF NOT EXISTS entries_no_delete
+                     BEFORE DELETE ON entries
+                     BEGIN
+                         SELECT RAISE(ABORT,
+                             'entries table is append-only: DELETE is not permitted');
+                     END;
+
+                 PRAGMA user_version=3;
+                 COMMIT;
+                 PRAGMA foreign_keys=ON;",
+            )
+            .map_err(|e| LedgerError::Serialization(format!("schema migration 2→3 failed: {e}")))?;
+        } else {
+            conn.execute_batch("PRAGMA user_version=3;")
+                .map_err(|e| LedgerError::Serialization(format!("PRAGMA user_version=3: {e}")))?;
+        }
+    }
+
     Ok(())
 }
 
@@ -364,12 +454,13 @@ impl EntryDb {
                     status          TEXT    NOT NULL,
                     domain          TEXT    NOT NULL,
                     external_ref    TEXT,
-                    idempotency_key TEXT    UNIQUE,
+                    idempotency_key TEXT,
                     content_hash    TEXT    NOT NULL,
                     chain_hash      TEXT    NOT NULL,
                     effective_at    TEXT    NOT NULL,
                     posted_at       TEXT    NOT NULL,
-                    data            BLOB    NOT NULL
+                    data            BLOB    NOT NULL,
+                    UNIQUE(domain, idempotency_key)
                 );
                 CREATE TABLE IF NOT EXISTS accounts (
                     id   TEXT PRIMARY KEY,
@@ -401,14 +492,15 @@ impl EntryDb {
                                     )),
                     domain          TEXT    NOT NULL,
                     external_ref    TEXT,
-                    idempotency_key TEXT    UNIQUE,
+                    idempotency_key TEXT,
                     content_hash    TEXT    NOT NULL
                                     CHECK (length(content_hash) = 64),
                     chain_hash      TEXT    NOT NULL
                                     CHECK (length(chain_hash) = 64),
                     effective_at    TEXT    NOT NULL,
                     posted_at       TEXT    NOT NULL,
-                    data            BLOB    NOT NULL
+                    data            BLOB    NOT NULL,
+                    UNIQUE(domain, idempotency_key)
                 );
                 CREATE TABLE IF NOT EXISTS accounts (
                     id   TEXT PRIMARY KEY,
@@ -420,8 +512,8 @@ impl EntryDb {
                     ON entries(status);
                 CREATE INDEX IF NOT EXISTS idx_entries_external_ref
                     ON entries(external_ref) WHERE external_ref IS NOT NULL;
-                -- Note: no separate idx_entries_idem_key — the UNIQUE constraint
-                -- above creates an implicit B-tree index on idempotency_key.
+                -- Note: no separate idempotency index — UNIQUE(domain,
+                -- idempotency_key) creates an implicit composite index.
                 CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts
                     USING fts5(metadata, content='', tokenize='unicode61');
                 -- Append-only guard triggers (Fix #41) — reject any attempt to
@@ -717,13 +809,13 @@ impl EntryDb {
         result.map(|b| decode_entry(&b)).transpose()
     }
 
-    /// Check whether an idempotency key already exists.
-    pub fn idempotency_key_exists(&self, key: &str) -> Result<bool, LedgerError> {
+    /// Check whether an idempotency key already exists **in `domain`**.
+    pub fn idempotency_key_exists(&self, domain: &str, key: &str) -> Result<bool, LedgerError> {
         let conn = self.lock()?;
         let count: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM entries WHERE idempotency_key = ?1",
-                params![key],
+                "SELECT COUNT(*) FROM entries WHERE domain = ?1 AND idempotency_key = ?2",
+                params![domain, key],
                 |row| row.get(0),
             )
             .map_err(|e| LedgerError::Serialization(format!("SQLite query error: {e}")))?;
@@ -740,13 +832,37 @@ impl EntryDb {
             .map_err(|e| LedgerError::Serialization(format!("PRAGMA user_version: {e}")))
     }
 
+    /// Get the entry previously posted with `key` in `domain`, if any.
+    pub fn entry_for_idempotency_key(
+        &self,
+        domain: &str,
+        key: &str,
+    ) -> Result<Option<JournalEntry>, LedgerError> {
+        let conn = self.lock()?;
+        let blob = conn
+            .query_row(
+                "SELECT data FROM entries \
+                 WHERE domain = ?1 AND idempotency_key = ?2 LIMIT 1",
+                params![domain, key],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map_err(|e| LedgerError::Serialization(format!("SQLite query error: {e}")))?;
+        blob.map(|b| decode_entry(&b)).transpose()
+    }
+
     /// Get the sequence number of an entry by idempotency key (O(1) index lookup).
-    pub fn sequence_for_idempotency_key(&self, key: &str) -> Result<Option<u64>, LedgerError> {
+    pub fn sequence_for_idempotency_key(
+        &self,
+        domain: &str,
+        key: &str,
+    ) -> Result<Option<u64>, LedgerError> {
         let conn = self.lock()?;
         let result = conn
             .query_row(
-                "SELECT sequence FROM entries WHERE idempotency_key = ?1 LIMIT 1",
-                params![key],
+                "SELECT sequence FROM entries \
+                 WHERE domain = ?1 AND idempotency_key = ?2 LIMIT 1",
+                params![domain, key],
                 |row| row.get::<_, i64>(0),
             )
             .optional()

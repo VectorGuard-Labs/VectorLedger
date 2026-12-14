@@ -661,9 +661,11 @@ mod tests {
         let g = store.read().await;
         let version = g.entry_db().schema_version().unwrap();
         assert_eq!(
-            version, 2,
-            "expected schema version 2 (CHECK constraints + append-only triggers); \
-             got {version} — apply_schema_migrations may not have run"
+            version,
+            crate::entry_db::CURRENT_SCHEMA_VERSION,
+            "expected schema version {} (CHECK constraints, append-only triggers, \
+             scoped idempotency); got {version} — apply_schema_migrations may not have run",
+            crate::entry_db::CURRENT_SCHEMA_VERSION
         );
     }
 
@@ -697,8 +699,8 @@ mod tests {
         // Confirm migration ran.
         assert_eq!(
             entry_db.schema_version().unwrap(),
-            2,
-            "schema must be at version 2 before this test is meaningful"
+            crate::entry_db::CURRENT_SCHEMA_VERSION,
+            "schema must be current before this test is meaningful"
         );
 
         // Build two minimal JournalEntry values that share an idempotency key

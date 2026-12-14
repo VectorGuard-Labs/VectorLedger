@@ -481,6 +481,35 @@ pub fn scan_last_sequence(wal_dir: &Path, master_key: Option<&[u8; 32]>) -> Resu
 /// Scans a single segment file to find the highest sequence number in it.
 /// Much faster than scanning the whole WAL — used at startup to seed the
 /// sequence counter without reading all 20+ GB of historical WAL data.
+/// Return the byte offset just past the last *valid* record in a segment.
+///
+/// Returns `None` when the segment cannot be validated at all (for example an
+/// encrypted segment opened without the correct key).  Callers must only
+/// truncate when this returns `Some`, otherwise a key mismatch could destroy
+/// valid data.
+pub fn scan_valid_end_in_segment(
+    segment_path: &Path,
+    segment_index: u64,
+    master_key: Option<&[u8; 32]>,
+) -> Result<Option<u64>, WalError> {
+    let mut reader = SegmentReader::open(segment_path, segment_index, master_key.copied())?;
+    let mut valid_end = 0u64;
+    loop {
+        match reader.next_record() {
+            None => break,
+            Some(Ok(_)) => valid_end = reader.byte_offset,
+            Some(Err(
+                WalError::ChecksumMismatch { .. }
+                | WalError::TruncatedRecord { .. }
+                | WalError::BadMagic,
+            )) => break,
+            Some(Err(WalError::Decryption)) => return Ok(None),
+            Some(Err(e)) => return Err(e),
+        }
+    }
+    Ok(Some(valid_end))
+}
+
 pub fn scan_last_sequence_in_segment(
     segment_path: &Path,
     segment_index: u64,

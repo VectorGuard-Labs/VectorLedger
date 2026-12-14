@@ -39,6 +39,7 @@ pub mod optimizer;
 pub mod parser;
 pub mod planner;
 pub mod result;
+pub mod scope;
 #[cfg(test)]
 mod sql_tests;
 
@@ -49,3 +50,4 @@ pub use planner::{
     AggFn, AggregateSpec, JoinSpec, JoinType, LogicalPlan, LogicalPlanBuilder, WindowFn, WindowSpec,
 };
 pub use result::{QueryResult, Row, Value};
+pub use scope::AccessScope;
