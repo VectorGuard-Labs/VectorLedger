@@ -68,11 +68,13 @@ fn constant_fold(plan: LogicalPlan) -> LogicalPlan {
         LogicalPlan::ScanEntries {
             filter: Some(EntryFilter::Limit(0)),
             projections,
+            limit,
         } => {
             // LIMIT 0 ⟹ empty result; keep plan but signal with Limit(0).
             LogicalPlan::ScanEntries {
                 filter: Some(EntryFilter::Limit(0)),
                 projections,
+                limit,
             }
         }
         LogicalPlan::Join(mut spec) => {
@@ -101,19 +103,24 @@ pub fn explain(plan: &LogicalPlan, indent: usize) -> String {
         LogicalPlan::ScanEntries {
             filter,
             projections,
-        } => format!("{pad}ScanEntries {{ filter: {filter:?}, projections: {projections:?} }}"),
+            limit,
+        } => format!(
+            "{pad}ScanEntries {{ filter: {filter:?}, projections: {projections:?}, limit: {limit:?} }}"
+        ),
         LogicalPlan::ScanLedgerLines {
             filter,
             projections,
-        } => {
-            format!("{pad}ScanLedgerLines {{ filter: {filter:?}, projections: {projections:?} }}")
-        }
+            limit,
+        } => format!(
+            "{pad}ScanLedgerLines {{ filter: {filter:?}, projections: {projections:?}, limit: {limit:?} }}"
+        ),
         LogicalPlan::ScanAccounts {
             filter,
             projections,
-        } => {
-            format!("{pad}ScanAccounts {{ filter: {filter:?}, projections: {projections:?} }}")
-        }
+            limit,
+        } => format!(
+            "{pad}ScanAccounts {{ filter: {filter:?}, projections: {projections:?}, limit: {limit:?} }}"
+        ),
         LogicalPlan::GetBalance { account_ref } => format!("{pad}GetBalance({account_ref})"),
         LogicalPlan::VerifyChain { from_seq, to_seq } => {
             format!("{pad}VerifyChain {{ from: {from_seq:?}, to: {to_seq:?} }}")

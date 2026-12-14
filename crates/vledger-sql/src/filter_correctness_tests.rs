@@ -89,9 +89,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DEFECT (P1): SELECT ... WHERE description IN (...) plans ByValueIn, which \
-                exec_scan_entries does not implement — it falls through to an unfiltered \
-                full scan and returns every entry"]
     fn in_list_filter_on_description_returns_only_matching_rows() {
         let (_dir, mut store) = setup();
         let (cash, rev) = mk_accounts(&mut store);
@@ -129,9 +126,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DEFECT (P1): SELECT ... FROM accounts WHERE account_type IN ('asset') \
-                plans ByValueIn with an unknown column, which exec_scan_accounts maps to \
-                `true` (fail-open) — every account is returned"]
     fn in_list_filter_on_account_type_returns_only_matching_accounts() {
         let (_dir, mut store) = setup();
         let _ = mk_accounts(&mut store);
@@ -149,8 +143,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DEFECT (P2): LIMIT is discarded whenever a WHERE clause is present, so \
-                a bounded query can return an unbounded number of rows"]
     fn limit_is_honoured_together_with_a_where_clause() {
         let (_dir, mut store) = setup();
         let (cash, rev) = mk_accounts(&mut store);
@@ -171,7 +163,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DEFECT (P2): LIMIT on the accounts table is silently dropped"]
     fn limit_on_accounts_table_is_honoured() {
         let (_dir, mut store) = setup();
         let _ = mk_accounts(&mut store);
@@ -183,9 +174,6 @@ mod tests {
     // ── JOIN correctness ──────────────────────────────────────────────────
 
     #[test]
-    #[ignore = "DEFECT (P1): the JOIN ON clause is never parsed or evaluated; the \
-                executor joins on an unrelated key so a join that must match returns \
-                zero rows (existing test only asserts `<= 5`, which 0 rows satisfies)"]
     fn join_on_domain_returns_matching_rows() {
         let (_dir, mut store) = setup();
         let (cash, rev) = mk_accounts(&mut store);

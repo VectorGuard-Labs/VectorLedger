@@ -254,9 +254,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DEFECT (P1): VerifyEntry is missing from the check_plan_privilege match, \
-                so ReadOnly can run SELECT VERIFY_ENTRY(n) although auth.rs documents \
-                verify capability as Admin/Operator/Auditor only"]
     fn readonly_role_cannot_verify_a_single_entry() {
         let plan = plan("SELECT VERIFY_ENTRY(1)");
         assert!(

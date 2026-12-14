@@ -30,6 +30,7 @@ pub enum LogicalPlan {
     ScanEntries {
         filter: Option<EntryFilter>,
         projections: Vec<String>,
+        limit: Option<usize>,
     },
 
     /// SELECT * FROM ledger_lines [WHERE …]
@@ -40,12 +41,14 @@ pub enum LogicalPlan {
     ScanLedgerLines {
         filter: Option<EntryFilter>,
         projections: Vec<String>,
+        limit: Option<usize>,
     },
 
     /// SELECT * FROM accounts [WHERE …]
     ScanAccounts {
         filter: Option<EntryFilter>,
         projections: Vec<String>,
+        limit: Option<usize>,
     },
 
     /// SELECT BALANCE('<account_code_or_id>')
@@ -112,8 +115,10 @@ pub struct JoinSpec {
     pub left: Box<LogicalPlan>,
     pub right: Box<LogicalPlan>,
     pub join_type: JoinType,
-    /// `"ledger.account_id = accounts.id"` style condition (string form for now).
+    /// `"ledger.account_id = accounts.id"` style condition (string form).
     pub on_condition: String,
+    /// Parsed equality columns from the ON clause: (left column, right column).
+    pub on_columns: Option<(String, String)>,
     /// Columns to project from the joined output.
     pub projections: Vec<String>,
 }
@@ -275,6 +280,7 @@ impl LogicalPlanBuilder {
     // ── SELECT ────────────────────────────────────────────────────────────
 
     fn plan_query(q: Query) -> Result<LogicalPlan, SqlError> {
+        let limit = parse_limit(&q.limit)?;
         let body = match *q.body {
             SetExpr::Select(s) => s,
             other => return Err(SqlError::Unsupported(format!("query body: {other}"))),
@@ -413,7 +419,7 @@ impl LogicalPlanBuilder {
                         SelectItem::ExprWithAlias { alias, .. } => alias.value.clone(),
                         _ => format!("{wfn}"),
                     };
-                    let scan = base_scan(&primary_table, &body.selection, &q.limit)?;
+                    let scan = base_scan(&primary_table, &body.selection, limit)?;
                     return Ok(LogicalPlan::Window(WindowSpec {
                         input: Box::new(scan),
                         window_fn: wfn,
@@ -437,7 +443,7 @@ impl LogicalPlanBuilder {
                 GroupByExpr::Expressions(exprs, _) => exprs.iter().map(expr_to_col_name).collect(),
                 _ => vec![],
             };
-            let scan = base_scan(&primary_table, &body.selection, &q.limit)?;
+            let scan = base_scan(&primary_table, &body.selection, limit)?;
             return Ok(LogicalPlan::Aggregate(AggregateSpec {
                 input: Box::new(scan),
                 group_by,
@@ -450,9 +456,10 @@ impl LogicalPlanBuilder {
             let join_clause = &body.from[0].joins[0];
             let right_table = extract_table_name(&join_clause.relation)?;
             let on_cond = format!("{:?}", join_clause.join_operator);
+            let on_columns = parse_join_on(&join_clause.join_operator)?;
 
-            let left = base_scan(&primary_table, &body.selection, &q.limit)?;
-            let right = base_scan(&right_table, &None, &None)?;
+            let left = base_scan(&primary_table, &body.selection, limit)?;
+            let right = base_scan(&right_table, &None, None)?;
 
             let join_type = match &join_clause.join_operator {
                 sqlparser::ast::JoinOperator::LeftOuter(_) => JoinType::LeftOuter,
@@ -475,38 +482,15 @@ impl LogicalPlanBuilder {
                 right: Box::new(right),
                 join_type,
                 on_condition: on_cond,
+                on_columns,
                 projections,
             }));
         }
 
         // ── Simple scan ───────────────────────────────────────────────────
-        let filter = if let Some(selection) = body.selection {
-            Some(parse_where_to_entry_filter(&primary_table, selection)?)
-        } else if let Some(limit_expr) = q.limit {
-            if let Expr::Value(SqlValue::Number(n, _)) = limit_expr {
-                let n: usize = n
-                    .parse()
-                    .map_err(|_| SqlError::TypeError("LIMIT must be integer".into()))?;
-                let projections = parse_projections(&body.projection);
-                return match primary_table.as_str() {
-                    TABLE_LEDGER => Ok(LogicalPlan::ScanEntries {
-                        filter: Some(EntryFilter::Limit(n)),
-                        projections,
-                    }),
-                    TABLE_LEDGER_LINES => Ok(LogicalPlan::ScanLedgerLines {
-                        filter: Some(EntryFilter::Limit(n)),
-                        projections,
-                    }),
-                    TABLE_ACCOUNTS => Ok(LogicalPlan::ScanAccounts {
-                        filter: None,
-                        projections,
-                    }),
-                    t => Err(SqlError::UnknownTable(t.into())),
-                };
-            }
-            None
-        } else {
-            None
+        let filter = match body.selection {
+            Some(selection) => Some(parse_where_to_entry_filter(&primary_table, selection)?),
+            None => None,
         };
 
         let projections = parse_projections(&body.projection);
@@ -514,14 +498,17 @@ impl LogicalPlanBuilder {
             TABLE_LEDGER => Ok(LogicalPlan::ScanEntries {
                 filter,
                 projections,
+                limit,
             }),
             TABLE_LEDGER_LINES => Ok(LogicalPlan::ScanLedgerLines {
                 filter,
                 projections,
+                limit,
             }),
             TABLE_ACCOUNTS => Ok(LogicalPlan::ScanAccounts {
                 filter,
                 projections,
+                limit,
             }),
             t => Err(SqlError::UnknownTable(t.into())),
         }
@@ -873,6 +860,14 @@ fn parse_where_to_entry_filter(table: &str, expr: Expr) -> Result<EntryFilter, S
             (TABLE_ACCOUNTS, "currency") => {
                 Ok(EntryFilter::ByDomain(format!("__account_currency:{val}")))
             }
+            (TABLE_ACCOUNTS, "account_type") => Ok(EntryFilter::ByValueIn {
+                column: "account_type".into(),
+                values: vec![val],
+            }),
+            (TABLE_ACCOUNTS, "status") => Ok(EntryFilter::ByValueIn {
+                column: "status".into(),
+                values: vec![val],
+            }),
             _ => Err(SqlError::ColumnNotFound(col)),
         }
     } else {
@@ -888,33 +883,86 @@ fn parse_where_to_entry_filter(table: &str, expr: Expr) -> Result<EntryFilter, S
 fn base_scan(
     table: &str,
     selection: &Option<Expr>,
-    limit: &Option<Expr>,
+    limit: Option<usize>,
 ) -> Result<LogicalPlan, SqlError> {
-    let filter = if let Some(sel) = selection {
-        Some(parse_where_to_entry_filter(table, sel.clone())?)
-    } else if let Some(Expr::Value(SqlValue::Number(n, _))) = limit {
-        let n: usize = n
-            .parse()
-            .map_err(|_| SqlError::TypeError("LIMIT must be integer".into()))?;
-        Some(EntryFilter::Limit(n))
-    } else {
-        None
+    let filter = match selection {
+        Some(sel) => Some(parse_where_to_entry_filter(table, sel.clone())?),
+        None => None,
     };
     match table {
         TABLE_LEDGER => Ok(LogicalPlan::ScanEntries {
             filter,
             projections: vec![],
+            limit,
         }),
         TABLE_LEDGER_LINES => Ok(LogicalPlan::ScanLedgerLines {
             filter,
             projections: vec![],
+            limit,
         }),
         TABLE_ACCOUNTS => Ok(LogicalPlan::ScanAccounts {
             filter,
             projections: vec![],
+            limit,
         }),
         t => Err(SqlError::UnknownTable(t.into())),
     }
+}
+
+/// Parse the optional `LIMIT n` clause into a non-negative count.
+fn parse_limit(limit: &Option<Expr>) -> Result<Option<usize>, SqlError> {
+    match limit {
+        None => Ok(None),
+        Some(Expr::Value(SqlValue::Number(n, _))) => n
+            .parse::<usize>()
+            .map(Some)
+            .map_err(|_| SqlError::TypeError("LIMIT must be a non-negative integer".into())),
+        Some(other) => Err(SqlError::Unsupported(format!("LIMIT {other}"))),
+    }
+}
+
+/// Parse a JOIN `ON a.x = b.y` equality into `(x, y)` column names.
+fn parse_join_on(op: &sqlparser::ast::JoinOperator) -> Result<Option<(String, String)>, SqlError> {
+    use sqlparser::ast::{JoinConstraint, JoinOperator};
+    let constraint = match op {
+        JoinOperator::Inner(c) | JoinOperator::LeftOuter(c) => c,
+        other => {
+            return Err(SqlError::Unsupported(format!(
+                "only INNER and LEFT JOIN are supported: {other:?}"
+            )))
+        }
+    };
+    let expr = match constraint {
+        JoinConstraint::On(e) => e,
+        other => {
+            return Err(SqlError::Unsupported(format!(
+                "JOIN requires an ON condition: {other:?}"
+            )))
+        }
+    };
+    let Expr::BinaryOp {
+        left,
+        op: BinaryOperator::Eq,
+        right,
+    } = expr
+    else {
+        return Err(SqlError::Unsupported(
+            "JOIN ON must be an equality between two columns".into(),
+        ));
+    };
+    let col = |e: &Expr| -> Result<String, SqlError> {
+        match e {
+            Expr::Identifier(i) => Ok(i.value.to_lowercase()),
+            Expr::CompoundIdentifier(parts) => parts
+                .last()
+                .map(|i| i.value.to_lowercase())
+                .ok_or_else(|| SqlError::Unsupported("empty column identifier".into())),
+            _ => Err(SqlError::Unsupported(
+                "JOIN ON sides must be column names".into(),
+            )),
+        }
+    };
+    Ok(Some((col(left)?, col(right)?)))
 }
 
 /// Parse a SELECT projection list into a Vec<String> of column names.
@@ -1046,4 +1094,3 @@ fn single_values_row(rows: Vec<Vec<Expr>>, table: &str) -> Result<Vec<Expr>, Sql
     }
     Ok(rows.into_iter().next().unwrap_or_default())
 }
-

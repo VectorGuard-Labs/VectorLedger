@@ -1950,6 +1950,25 @@ impl LedgerStore {
         if !exists {
             return Err(LedgerError::EntryNotFound(entry_id.to_string()));
         }
+
+        let current = self.effective_status(&entry_id);
+        let allowed = matches!(
+            (current, new_status),
+            (
+                EntryStatus::Posted,
+                EntryStatus::Pending | EntryStatus::Settled | EntryStatus::Failed
+            ) | (
+                EntryStatus::Pending,
+                EntryStatus::Settled | EntryStatus::Failed
+            )
+        );
+        if !allowed {
+            return Err(LedgerError::InvalidSettlementTransition {
+                from: current,
+                to: new_status,
+            });
+        }
+
         // Check legal hold on any involved account.
         for line in &entry_lines {
             if self.legal_hold_accounts.contains(&line.account_id) {
@@ -1996,8 +2015,12 @@ impl LedgerStore {
             .get_mut(account_id)
             .ok_or_else(|| LedgerError::AccountNotFound(account_id.to_string()))?;
         acct.legal_hold = hold;
-        let bytes = encode(acct)?;
+        let updated = acct.clone();
+        let bytes = encode(&updated)?;
         self.persist_row(TABLE_ACCOUNTS, &bytes, MutationKind::Delete, None)?;
+        // Persist to the SQLite account index too, so the hold survives a
+        // restart that skips WAL segments already checkpointed to SQLite.
+        self.entry_db.upsert_account(&updated)?;
         if hold {
             self.legal_hold_accounts.insert(*account_id);
         } else {
@@ -2126,6 +2149,8 @@ impl LedgerStore {
             MutationKind::Insert,
             None,
         )?;
+
+        self.reconciliation_history.push(record.clone());
 
         info!(
             run_id = %record.id,

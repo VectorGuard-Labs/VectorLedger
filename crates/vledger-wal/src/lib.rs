@@ -46,9 +46,9 @@
 //! └──────────────────────────────────────────────────────────┘
 //! ```
 
-pub mod encrypt;
 #[cfg(test)]
 mod durability_tests;
+pub mod encrypt;
 #[cfg(test)]
 mod encryption_migration_tests;
 pub mod error;

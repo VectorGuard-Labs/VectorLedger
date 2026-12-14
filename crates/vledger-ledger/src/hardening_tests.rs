@@ -368,8 +368,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DEFECT: reconcile_and_record persists the record but does not add it to \
-                in-memory reconciliation_history(); the just-completed run is invisible until restart"]
     fn reconciliation_history_contains_the_run_just_recorded() {
         let (_dir, mut store) = setup();
         let (cash, rev) = accounts(&mut store);
@@ -387,9 +385,6 @@ mod tests {
     // ══════════════════════════════════════════════════════════════════════
 
     #[test]
-    #[ignore = "DEFECT (P0): JournalEntry::validate() does not reject negative \
-                amounts; a 'balanced' entry with negative debit and credit mints \
-                balance on both accounts while check_financial_invariants() passes"]
     fn negative_amounts_must_be_rejected() {
         let (_dir, mut store) = setup();
         let inc = mk_account(&mut store, "INC", AccountType::Income);
@@ -412,8 +407,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DEFECT (P0): post_entry() panics on Amount::new(i64::MIN) because \
-                store.rs calls i64::abs() which overflows for i64::MIN"]
     fn posting_i64_min_amount_must_return_error_not_panic() {
         let (_dir, mut store) = setup();
         let (cash, rev) = accounts(&mut store);
@@ -437,7 +430,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DEFECT (P0): Amount::abs() panics on i64::MIN instead of handling overflow"]
     fn amount_abs_of_i64_min_must_not_panic() {
         let outcome = std::panic::catch_unwind(|| Amount::new(i64::MIN).unwrap().abs());
         assert!(
@@ -447,9 +439,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DEFECT (P1): JournalEntry::validate() does not back the documented \
-                non-zero amount invariant; a zero-amount entry deserialized through \
-                serde (which bypasses Amount::new) posts successfully"]
     fn zero_amount_line_must_be_rejected_by_validate() {
         let (_dir, mut store) = setup();
         let (cash, rev) = accounts(&mut store);
@@ -457,9 +446,16 @@ mod tests {
             .debit(cash, Amount::new(1).unwrap(), "USD")
             .credit(rev, Amount::new(1).unwrap(), "USD")
             .build();
-        // Simulate a zero Amount arriving through deserialization.  Amount has a
-        // derived Deserialize that does not enforce the non-zero invariant.
-        let zero: Amount = serde_json::from_str("0").unwrap();
+        // Deserialising a zero amount must fail: `Amount`'s custom
+        // Deserialize enforces the non-zero invariant.
+        assert!(
+            serde_json::from_str::<Amount>("0").is_err(),
+            "Amount deserialization must reject zero"
+        );
+
+        // Defence in depth: even a zero constructed via the internal helper
+        // must be rejected by validate() and post_entry().
+        let zero = Amount::zero();
         entry.lines[0].amount = zero;
         entry.lines[1].amount = zero;
 
@@ -474,9 +470,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DEFECT (P1): an entry mixing currencies (e.g. 100 USD debit vs \
-                100 EUR credit) passes validate() and posts as if the two currencies \
-                were equal; no FX conversion or same-currency rule is enforced"]
     fn mixed_currency_entry_must_not_validate_as_balanced() {
         let (_dir, mut store) = setup();
         let usd = store
@@ -578,8 +571,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DEFECT (P1): settlement state machine is not enforced; a Settled \
-                entry can transition back to Pending/Failed despite doc comments"]
     fn settled_entry_cannot_return_to_earlier_state() {
         let (_dir, mut store) = setup();
         let (cash, rev) = accounts(&mut store);
@@ -602,8 +593,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DEFECT (P1): a reversed entry can still be marked Settled; \
-                effective_status() then masks the Reversed state as Settled"]
     fn reversed_entry_cannot_be_settled() {
         let (_dir, mut store) = setup();
         let (cash, rev) = accounts(&mut store);
@@ -622,9 +611,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DEFECT (P1): set_legal_hold() does not upsert the account row in \
-                SQLite; when a checkpoint causes accounts to be reloaded from SQLite \
-                the hold is silently lost after restart"]
     fn legal_hold_is_persisted_in_the_account_index() {
         let (_dir, mut store) = setup();
         let (cash, _rev) = accounts(&mut store);

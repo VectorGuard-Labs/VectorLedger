@@ -72,9 +72,7 @@ mod tests {
     /// Write a complete, committed transaction with one row.
     fn write_tx(writer: &mut WalWriter, tx_id: u64, row: &[u8]) -> CommitPayload {
         let payload = data_payload(row);
-        writer
-            .append(tx_id, RecordType::Begin, Vec::new())
-            .unwrap();
+        writer.append(tx_id, RecordType::Begin, Vec::new()).unwrap();
         writer
             .append_record(tx_id, RecordType::Data, &payload)
             .unwrap();
@@ -139,9 +137,7 @@ mod tests {
             let mut writer = WalWriter::open(&wal).unwrap();
             let payload = data_payload(b"never-committed");
             writer.append(7, RecordType::Begin, Vec::new()).unwrap();
-            writer
-                .append_record(7, RecordType::Data, &payload)
-                .unwrap();
+            writer.append_record(7, RecordType::Data, &payload).unwrap();
             writer.sync().unwrap();
             // No Commit record.
         }
@@ -161,17 +157,16 @@ mod tests {
             let mut writer = WalWriter::open(&wal).unwrap();
             let payload = data_payload(b"rolled-back");
             writer.append(8, RecordType::Begin, Vec::new()).unwrap();
-            writer
-                .append_record(8, RecordType::Data, &payload)
-                .unwrap();
-            writer
-                .append(8, RecordType::Rollback, Vec::new())
-                .unwrap();
+            writer.append_record(8, RecordType::Data, &payload).unwrap();
+            writer.append(8, RecordType::Rollback, Vec::new()).unwrap();
             writer.sync().unwrap();
         }
 
         let recovery = crate::recover(&wal).unwrap();
-        assert!(recovery.committed.is_empty(), "rollback must discard the transaction");
+        assert!(
+            recovery.committed.is_empty(),
+            "rollback must discard the transaction"
+        );
         assert_eq!(
             recovery.discarded_tx_count, 0,
             "an explicitly rolled-back transaction is not an in-flight discard"
@@ -210,9 +205,7 @@ mod tests {
     fn write_record_and_seq(writer: &mut WalWriter, row: &[u8]) -> u64 {
         let payload = data_payload(row);
         writer.append(1, RecordType::Begin, Vec::new()).unwrap();
-        writer
-            .append_record(1, RecordType::Data, &payload)
-            .unwrap();
+        writer.append_record(1, RecordType::Data, &payload).unwrap();
         let commit = unsigned_commit(std::slice::from_ref(&payload));
         writer
             .append_record(1, RecordType::Commit, &commit)
@@ -335,9 +328,7 @@ mod tests {
             let mut writer = WalWriter::open(&wal).unwrap();
             let payload = data_payload(b"signed-row");
             writer.append(9, RecordType::Begin, Vec::new()).unwrap();
-            writer
-                .append_record(9, RecordType::Data, &payload)
-                .unwrap();
+            writer.append_record(9, RecordType::Data, &payload).unwrap();
             let commit = signed_commit(std::slice::from_ref(&payload), &key);
             writer
                 .append_record(9, RecordType::Commit, &commit)
@@ -358,9 +349,7 @@ mod tests {
             let mut writer = WalWriter::open(&wal).unwrap();
             let payload = data_payload(b"signed-row");
             writer.append(9, RecordType::Begin, Vec::new()).unwrap();
-            writer
-                .append_record(9, RecordType::Data, &payload)
-                .unwrap();
+            writer.append_record(9, RecordType::Data, &payload).unwrap();
             let mut commit = signed_commit(std::slice::from_ref(&payload), &key);
             commit.signature[0] ^= 0xFF;
             writer
@@ -378,10 +367,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DEFECT (P1): recovery never recomputes row_hash from row_data, and \
-                verify_commit_full hashes the untrusted row_hash field.  A WAL \
-                rewrite with valid CRC and a valid commit signature can therefore \
-                swap row_data for arbitrary content and still pass verified recovery"]
     fn data_row_hash_must_be_verified_against_row_data() {
         let (_dir, wal) = wal_dir();
         let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
@@ -399,9 +384,7 @@ mod tests {
                 prev_hash: None,
             };
             writer.append(9, RecordType::Begin, Vec::new()).unwrap();
-            writer
-                .append_record(9, RecordType::Data, &payload)
-                .unwrap();
+            writer.append_record(9, RecordType::Data, &payload).unwrap();
             let commit = signed_commit(std::slice::from_ref(&payload), &key);
             writer
                 .append_record(9, RecordType::Commit, &commit)
@@ -426,9 +409,7 @@ mod tests {
             let mut writer = WalWriter::open(&wal).unwrap();
             let payload = data_payload(b"signed-row");
             writer.append(9, RecordType::Begin, Vec::new()).unwrap();
-            writer
-                .append_record(9, RecordType::Data, &payload)
-                .unwrap();
+            writer.append_record(9, RecordType::Data, &payload).unwrap();
             let mut commit = signed_commit(std::slice::from_ref(&payload), &key);
             commit.signature.truncate(63);
             writer
@@ -518,5 +499,4 @@ mod tests {
         );
         assert!(recovery.torn_write_detected);
     }
-
 }

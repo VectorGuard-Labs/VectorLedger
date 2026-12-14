@@ -17,7 +17,7 @@
 // Amount values is caught at compile time.
 #![deny(clippy::arithmetic_side_effects)]
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use std::ops::{Add, Neg, Sub};
 
@@ -30,8 +30,18 @@ use std::ops::{Add, Neg, Sub};
 ///
 /// However, at this layer `Amount` is sign-agnostic — the `JournalLine`
 /// specifies debit/credit explicitly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct Amount(i64);
+
+impl<'de> Deserialize<'de> for Amount {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = i64::deserialize(deserializer)?;
+        Amount::new(raw).ok_or_else(|| serde::de::Error::custom("Amount must be non-zero"))
+    }
+}
 
 impl Amount {
     /// Create an `Amount` from minor units.
@@ -64,8 +74,12 @@ impl Amount {
     }
 
     /// Absolute value.
+    ///
+    /// Saturates at `i64::MAX` for `i64::MIN`, whose mathematical absolute
+    /// value is not representable in `i64`.  This never panics — a financial
+    /// write path must return an error, not abort the process.
     pub fn abs(self) -> Self {
-        Self(self.0.abs())
+        Self(self.0.saturating_abs())
     }
 
     /// Returns true if this amount is positive (credit).

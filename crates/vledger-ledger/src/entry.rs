@@ -132,9 +132,28 @@ impl JournalEntry {
 
         let mut total_debits: i128 = 0;
         let mut total_credits: i128 = 0;
+        let mut currency: Option<&str> = None;
 
         for line in &self.lines {
-            let amt = line.amount.as_i128();
+            let amt = line.amount.as_i64();
+            if amt == 0 {
+                return Err(LedgerError::ZeroAmount);
+            }
+            if amt < 0 {
+                return Err(LedgerError::NegativeAmount(amt));
+            }
+            match currency {
+                None => currency = Some(line.currency_code.as_str()),
+                Some(expected) if expected != line.currency_code => {
+                    return Err(LedgerError::MixedCurrency {
+                        expected: expected.to_string(),
+                        found: line.currency_code.clone(),
+                    })
+                }
+                Some(_) => {}
+            }
+
+            let amt = amt as i128;
             match line.dr_cr {
                 DrCr::Debit => total_debits += amt,
                 DrCr::Credit => total_credits += amt,

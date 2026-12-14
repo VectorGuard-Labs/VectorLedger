@@ -55,20 +55,23 @@ impl<'a> ReadExecutor<'a> {
             LogicalPlan::ScanEntries {
                 filter,
                 projections,
+                limit,
             } => self
-                .exec_scan_entries(filter)
+                .exec_scan_entries(filter, limit)
                 .map(|r| r.project(&projections)),
             LogicalPlan::ScanLedgerLines {
                 filter,
                 projections,
+                limit,
             } => self
-                .exec_scan_ledger_lines(filter)
+                .exec_scan_ledger_lines(filter, limit)
                 .map(|r| r.project(&projections)),
             LogicalPlan::ScanAccounts {
                 filter,
                 projections,
+                limit,
             } => self
-                .exec_scan_accounts(filter)
+                .exec_scan_accounts(filter, limit)
                 .map(|r| r.project(&projections)),
             LogicalPlan::GetBalance { account_ref } => self.exec_get_balance(&account_ref),
             LogicalPlan::VerifyChain { from_seq, to_seq } => {
@@ -100,7 +103,11 @@ impl<'a> ReadExecutor<'a> {
     // to the result message so the caller knows to paginate.
     const DEFAULT_SCAN_LIMIT: usize = 10_000;
 
-    fn exec_scan_entries(&self, filter: Option<EntryFilter>) -> Result<QueryResult, SqlError> {
+    fn exec_scan_entries(
+        &self,
+        filter: Option<EntryFilter>,
+        limit: Option<usize>,
+    ) -> Result<QueryResult, SqlError> {
         let cols = vec![
             "sequence".into(),
             "id".into(),
@@ -116,11 +123,7 @@ impl<'a> ReadExecutor<'a> {
             "metadata".into(),
         ];
 
-        let explicit_limit = if let Some(EntryFilter::Limit(n)) = &filter {
-            Some(*n)
-        } else {
-            None
-        };
+        let explicit_limit = limit;
 
         // ── SQLite-accelerated paths ──────────────────────────────────────
 
@@ -274,7 +277,31 @@ impl<'a> ReadExecutor<'a> {
             );
         }
 
-        // ── Full scan fallback (Limit / None) — paginated via SQLite ─────
+        // ByValueIn: per-column `IN (...)` filter.  Unknown columns are a
+        // hard error — a typo must never silently disable the predicate.
+        if let Some(EntryFilter::ByValueIn { column, values }) = &filter {
+            let result_limit = explicit_limit.unwrap_or(Self::DEFAULT_SCAN_LIMIT);
+            let mut matched: Vec<vledger_ledger::JournalEntry> = Vec::new();
+            self.ledger.stream_entries(|entry| {
+                if entry_matches_values(&entry, column, values)? {
+                    matched.push(entry);
+                    if matched.len() >= result_limit {
+                        return Err(vledger_ledger::LedgerError::Serialization("limit".into()));
+                    }
+                }
+                Ok(())
+            })?;
+            return Self::build_scan_entries_result(
+                cols,
+                matched,
+                true,
+                None,
+                self.attach_proofs,
+                |root| self.ledger.sign_bytes(root),
+            );
+        }
+
+        // ── Full scan fallback (None) — paginated via SQLite ─────────────
         let limit = explicit_limit.unwrap_or(Self::DEFAULT_SCAN_LIMIT);
         let matched = self.ledger.entries_scan(limit);
         let cap_applied = explicit_limit.is_none() && matched.len() == limit;
@@ -377,7 +404,11 @@ impl<'a> ReadExecutor<'a> {
     //  2026-08-17  | 1        | Wire xfer   | <uuid>     | Debit  | 100.00 | USD      | main
     //  2026-08-17  | 1        | Wire xfer   | <uuid>     | Credit | 100.00 | USD      | main
 
-    fn exec_scan_ledger_lines(&self, filter: Option<EntryFilter>) -> Result<QueryResult, SqlError> {
+    fn exec_scan_ledger_lines(
+        &self,
+        filter: Option<EntryFilter>,
+        limit: Option<usize>,
+    ) -> Result<QueryResult, SqlError> {
         let cols = vec![
             "date".into(),
             "sequence".into(),
@@ -392,11 +423,7 @@ impl<'a> ReadExecutor<'a> {
             "metadata".into(),
         ];
 
-        let explicit_limit = if let Some(EntryFilter::Limit(n)) = &filter {
-            Some(*n)
-        } else {
-            None
-        };
+        let explicit_limit = limit;
 
         // ── SQLite-accelerated paths ──────────────────────────────────────
         // BySequence: O(1) SQLite point lookup.
@@ -406,7 +433,13 @@ impl<'a> ReadExecutor<'a> {
                     Some(e) => vec![e],
                     None => vec![],
                 };
-            return Self::build_scan_ledger_lines_result(cols, matched, &filter, false);
+            return Self::build_scan_ledger_lines_result(
+                cols,
+                matched,
+                &filter,
+                false,
+                explicit_limit,
+            );
         }
 
         // BySequenceIn: multiple O(1) SQLite point lookups.
@@ -416,7 +449,13 @@ impl<'a> ReadExecutor<'a> {
                 .filter_map(|seq| self.ledger.get_entry_by_sequence(*seq))
                 .collect();
             matched.sort_by_key(|e| e.sequence);
-            return Self::build_scan_ledger_lines_result(cols, matched, &filter, false);
+            return Self::build_scan_ledger_lines_result(
+                cols,
+                matched,
+                &filter,
+                false,
+                explicit_limit,
+            );
         }
 
         // ByDomain: SQLite index scan.
@@ -424,7 +463,13 @@ impl<'a> ReadExecutor<'a> {
             let limit = explicit_limit.unwrap_or(Self::DEFAULT_SCAN_LIMIT);
             let matched = self.ledger.entries_by_domain_limited(domain, limit);
             let cap_applied = explicit_limit.is_none() && matched.len() == limit;
-            return Self::build_scan_ledger_lines_result(cols, matched, &filter, cap_applied);
+            return Self::build_scan_ledger_lines_result(
+                cols,
+                matched,
+                &filter,
+                cap_applied,
+                explicit_limit,
+            );
         }
 
         // ByStatus: SQLite index scan.
@@ -432,20 +477,38 @@ impl<'a> ReadExecutor<'a> {
             let limit = explicit_limit.unwrap_or(Self::DEFAULT_SCAN_LIMIT);
             let matched = self.ledger.entries_by_status_limited(status, limit);
             let cap_applied = explicit_limit.is_none() && matched.len() == limit;
-            return Self::build_scan_ledger_lines_result(cols, matched, &filter, cap_applied);
+            return Self::build_scan_ledger_lines_result(
+                cols,
+                matched,
+                &filter,
+                cap_applied,
+                explicit_limit,
+            );
         }
 
         // ByExternalRef: SQLite index scan.
         if let Some(EntryFilter::ByExternalRef(r)) = &filter {
             let matched = self.ledger.entries_by_external_ref(r);
-            return Self::build_scan_ledger_lines_result(cols, matched, &filter, false);
+            return Self::build_scan_ledger_lines_result(
+                cols,
+                matched,
+                &filter,
+                false,
+                explicit_limit,
+            );
         }
 
         // ByMetadataSearch: FTS5 indexed search — fast regardless of ledger size.
         if let Some(EntryFilter::ByMetadataSearch(query)) = &filter {
             let limit = explicit_limit.unwrap_or(Self::DEFAULT_SCAN_LIMIT);
             let matched = self.ledger.search_metadata(query, limit);
-            return Self::build_scan_ledger_lines_result(cols, matched, &filter, false);
+            return Self::build_scan_ledger_lines_result(
+                cols,
+                matched,
+                &filter,
+                false,
+                explicit_limit,
+            );
         }
 
         // ByMetadataEq: stream full ledger + exact metadata string match (fallback).
@@ -467,7 +530,13 @@ impl<'a> ReadExecutor<'a> {
                 }
                 Ok(())
             });
-            return Self::build_scan_ledger_lines_result(cols, matched, &filter, false);
+            return Self::build_scan_ledger_lines_result(
+                cols,
+                matched,
+                &filter,
+                false,
+                explicit_limit,
+            );
         }
 
         // ByMetadataContains: stream full ledger + case-insensitive substring match.
@@ -489,14 +558,39 @@ impl<'a> ReadExecutor<'a> {
                 }
                 Ok(())
             });
-            return Self::build_scan_ledger_lines_result(cols, matched, &filter, false);
+            return Self::build_scan_ledger_lines_result(
+                cols,
+                matched,
+                &filter,
+                false,
+                explicit_limit,
+            );
         }
 
-        // ── Full scan fallback (Limit / None / ByDrCr) ───────────────────
+        // ByValueIn: per-column `IN (...)` filter.  Unknown columns are a
+        // hard error — a typo must never silently disable the predicate.
+        if let Some(EntryFilter::ByValueIn { column, values }) = &filter {
+            let mut matched: Vec<vledger_ledger::JournalEntry> = Vec::new();
+            self.ledger.stream_entries(|entry| {
+                if entry_matches_values(&entry, column, values)? {
+                    matched.push(entry);
+                }
+                Ok(())
+            })?;
+            return Self::build_scan_ledger_lines_result(
+                cols,
+                matched,
+                &filter,
+                false,
+                explicit_limit,
+            );
+        }
+
+        // ── Full scan fallback (None / ByDrCr) ───────────────────────────
         let limit = explicit_limit.unwrap_or(Self::DEFAULT_SCAN_LIMIT);
         let matched = self.ledger.entries_scan(limit);
         let cap_applied = explicit_limit.is_none() && matched.len() == limit;
-        Self::build_scan_ledger_lines_result(cols, matched, &filter, cap_applied)
+        Self::build_scan_ledger_lines_result(cols, matched, &filter, cap_applied, explicit_limit)
     }
 
     /// Shared row-builder for `exec_scan_ledger_lines`.
@@ -505,6 +599,7 @@ impl<'a> ReadExecutor<'a> {
         entries: Vec<vledger_ledger::JournalEntry>,
         filter: &Option<EntryFilter>,
         cap_applied: bool,
+        limit: Option<usize>,
     ) -> Result<QueryResult, SqlError> {
         let mut rows = Vec::new();
 
@@ -544,6 +639,9 @@ impl<'a> ReadExecutor<'a> {
             }
         }
 
+        if let Some(limit) = limit {
+            rows.truncate(limit);
+        }
         let n = rows.len();
         let message = if cap_applied {
             format!(
@@ -566,7 +664,11 @@ impl<'a> ReadExecutor<'a> {
 
     // ── SELECT FROM accounts ──────────────────────────────────────────────
 
-    fn exec_scan_accounts(&self, filter: Option<EntryFilter>) -> Result<QueryResult, SqlError> {
+    fn exec_scan_accounts(
+        &self,
+        filter: Option<EntryFilter>,
+        limit: Option<usize>,
+    ) -> Result<QueryResult, SqlError> {
         let cols = vec![
             "id".into(),
             "code".into(),
@@ -581,7 +683,7 @@ impl<'a> ReadExecutor<'a> {
         // Collect first so we don't hold the iterator while calling balance().
         let accounts: Vec<_> = self.ledger.all_accounts().cloned().collect();
 
-        let rows: Vec<Row> = accounts
+        let mut rows: Vec<Row> = accounts
             .iter()
             .filter(|a| match &filter {
                 None => true,
@@ -594,7 +696,13 @@ impl<'a> ReadExecutor<'a> {
                     "name" => values.iter().any(|v| &a.name == v),
                     "domain" => values.iter().any(|v| &a.domain == v),
                     "currency" => values.iter().any(|v| &a.currency_code == v),
-                    _ => true,
+                    "account_type" => values
+                        .iter()
+                        .any(|v| format!("{:?}", a.account_type).eq_ignore_ascii_case(v)),
+                    "status" => values
+                        .iter()
+                        .any(|v| format!("{:?}", a.status).eq_ignore_ascii_case(v)),
+                    _ => false,
                 },
                 Some(EntryFilter::ByDomain(d)) if d.starts_with("__account_code:") => {
                     a.code == d.trim_start_matches("__account_code:")
@@ -603,7 +711,7 @@ impl<'a> ReadExecutor<'a> {
                     a.currency_code == d.trim_start_matches("__account_currency:")
                 }
                 Some(EntryFilter::ByDomain(d)) => &a.domain == d,
-                _ => true,
+                _ => false,
             })
             .map(|a| {
                 let bal = self.ledger.balance(&a.id);
@@ -623,6 +731,9 @@ impl<'a> ReadExecutor<'a> {
             })
             .collect();
 
+        if let Some(limit) = limit {
+            rows.truncate(limit);
+        }
         let n = rows.len();
         Ok(QueryResult::rows(cols, rows, format!("{n} accounts")))
     }
@@ -795,51 +906,63 @@ impl<'a> ReadExecutor<'a> {
         use crate::planner::JoinType;
         use std::collections::HashMap;
 
+        let (left_join_col, right_join_col) = spec.on_columns.clone().ok_or_else(|| {
+            SqlError::Unsupported("JOIN requires an ON equality condition".into())
+        })?;
+
         let left_result = self.execute(*spec.left)?;
         let right_result = self.execute(*spec.right)?;
 
-        let right_key_col = right_result
+        let left_idx = left_result
             .columns
             .iter()
-            .position(|c| c == "id" || c == "code")
-            .unwrap_or(0);
+            .position(|c| c == &left_join_col)
+            .ok_or_else(|| SqlError::ColumnNotFound(left_join_col.clone()))?;
+        let right_idx = right_result
+            .columns
+            .iter()
+            .position(|c| c == &right_join_col)
+            .ok_or_else(|| SqlError::ColumnNotFound(right_join_col.clone()))?;
 
-        let mut right_map: HashMap<String, &Row> = HashMap::new();
+        // Index the right side by the ON column.
+        let mut right_map: HashMap<String, Vec<&Row>> = HashMap::new();
         for row in &right_result.rows {
-            if let Some(k) = row.values.get(right_key_col) {
-                right_map.insert(k.to_string(), row);
+            if let Some(k) = row.values.get(right_idx) {
+                right_map.entry(k.to_string()).or_default().push(row);
             }
         }
 
+        // Both sides can share column names (e.g. `id`, `domain`); rename the
+        // right-hand duplicates so the output stays length-consistent.
         let mut out_cols = left_result.columns.clone();
         for c in &right_result.columns {
-            if !out_cols.contains(c) {
+            if out_cols.contains(c) {
                 out_cols.push(format!("r_{c}"));
+            } else {
+                out_cols.push(c.clone());
             }
         }
 
         let mut rows: Vec<Row> = Vec::new();
         for left_row in &left_result.rows {
             let join_key = left_row
-                .get("account_id")
-                .or_else(|| left_row.values.first())
+                .values
+                .get(left_idx)
                 .map(|v| v.to_string())
                 .unwrap_or_default();
+            let matches = right_map.get(&join_key);
 
-            let right_row = right_map.get(&join_key).copied();
-            match (spec.join_type, right_row) {
-                (_, Some(rr)) => {
-                    let mut vals = left_row.values.clone();
-                    for v in &rr.values {
-                        vals.push(v.clone());
+            match (spec.join_type, matches) {
+                (_, Some(right_rows)) => {
+                    for right_row in right_rows {
+                        let mut vals = left_row.values.clone();
+                        vals.extend(right_row.values.iter().cloned());
+                        rows.push(Row::new(out_cols.clone(), vals));
                     }
-                    rows.push(Row::new(out_cols.clone(), vals));
                 }
                 (JoinType::LeftOuter, None) => {
                     let mut vals = left_row.values.clone();
-                    for _ in &right_result.columns {
-                        vals.push(Value::Null);
-                    }
+                    vals.extend(right_result.columns.iter().map(|_| Value::Null));
                     rows.push(Row::new(out_cols.clone(), vals));
                 }
                 (JoinType::Inner, None) => {}
@@ -1511,4 +1634,36 @@ mod tests {
         let result = ReadExecutor::new(&ledger).execute(plan);
         assert!(result.is_err());
     }
+}
+
+/// Match a journal entry against a generic `column IN (values)` predicate.
+///
+/// Unknown columns are rejected rather than treated as `true`: a typo or an
+/// unsupported predicate must fail closed, never expose all rows.
+fn entry_matches_values(
+    entry: &vledger_ledger::JournalEntry,
+    column: &str,
+    values: &[String],
+) -> Result<bool, vledger_ledger::LedgerError> {
+    let any = |f: &dyn Fn(&str) -> bool| values.iter().any(|v| f(v));
+    let matched = match column {
+        "sequence" => any(&|v| v.parse::<u64>().ok() == Some(entry.sequence)),
+        "id" => any(&|v| v == entry.id.to_string()),
+        "status" => any(&|v| format!("{:?}", entry.status).eq_ignore_ascii_case(v)),
+        "description" => any(&|v| v == entry.description),
+        "domain" => any(&|v| v == entry.domain),
+        "external_ref" => any(&|v| {
+            entry
+                .external_ref
+                .as_deref()
+                .map(|r| r == v)
+                .unwrap_or(false)
+        }),
+        other => {
+            return Err(vledger_ledger::LedgerError::Serialization(format!(
+                "unknown column '{other}' in IN predicate"
+            )))
+        }
+    };
+    Ok(matched)
 }

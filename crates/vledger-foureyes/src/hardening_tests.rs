@@ -67,8 +67,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DEFECT (P1): self-approval detection uses exact string comparison, so the \
-                same principal can approve their own submission by changing case"]
     fn self_approval_is_rejected_case_insensitively() {
         let (_dir, q) = queue();
         let record = q
@@ -83,8 +81,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DEFECT (P1): self-approval detection uses exact string comparison, so \
-                whitespace padding bypasses the dual-control check"]
     fn self_approval_is_rejected_with_surrounding_whitespace() {
         let (_dir, q) = queue();
         let record = q

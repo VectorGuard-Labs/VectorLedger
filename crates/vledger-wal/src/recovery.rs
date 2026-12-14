@@ -381,6 +381,17 @@ fn verify_commit_full(
         for data_record in data_records {
             match decode_data_payload(data_record) {
                 Ok(dp) => {
+                    // The row_hash must describe the row_data in this very
+                    // record.  Hashing the untrusted row_hash field alone
+                    // would let an attacker rewrite row_data while keeping a
+                    // signed commit chain intact.
+                    let actual_row_hash = *blake3::hash(&dp.row_data).as_bytes();
+                    if actual_row_hash != dp.row_hash {
+                        return Err(WalError::SignatureInvalid {
+                            sequence: data_record.header.sequence,
+                            reason: "row_hash does not match row_data".into(),
+                        });
+                    }
                     h.update(&dp.row_hash);
                 }
                 Err(e) => {

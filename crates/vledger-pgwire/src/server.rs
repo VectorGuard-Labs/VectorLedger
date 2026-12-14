@@ -1005,6 +1005,9 @@ fn check_plan_privilege(role: Role, plan: &LogicalPlan) -> Result<(), String> {
         MerkleRoot { .. } if !role.can_verify() => {
             Err(format!("role '{role}' cannot run MERKLE_ROOT"))
         }
+        VerifyEntry { .. } if !role.can_verify() => {
+            Err(format!("role '{role}' cannot run VERIFY_ENTRY"))
+        }
         ScanEntries { .. }
         | ScanAccounts { .. }
         | GetBalance { .. }

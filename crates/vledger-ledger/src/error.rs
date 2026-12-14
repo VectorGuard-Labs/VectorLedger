@@ -22,6 +22,18 @@ pub enum LedgerError {
     #[error("Amount must be non-zero")]
     ZeroAmount,
 
+    #[error("Journal line amount must be positive (got {0}); direction is expressed by dr_cr")]
+    NegativeAmount(i64),
+
+    #[error("Journal entry mixes currencies: expected {expected}, found {found}")]
+    MixedCurrency { expected: String, found: String },
+
+    #[error("Invalid settlement transition: {from:?} -> {to:?}")]
+    InvalidSettlementTransition {
+        from: crate::entry::EntryStatus,
+        to: crate::entry::EntryStatus,
+    },
+
     #[error(
         "Balance would go negative for account {account_id} (balance {balance}, debit {debit})"
     )]

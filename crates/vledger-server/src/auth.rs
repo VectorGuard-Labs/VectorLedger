@@ -796,6 +796,9 @@ pub fn check_plan_privilege(
         MerkleRoot { .. } if !session.role.can_verify() => {
             Err(format!("role '{}' cannot run MERKLE_ROOT", session.role))
         }
+        VerifyEntry { .. } if !session.role.can_verify() => {
+            Err(format!("role '{}' cannot run VERIFY_ENTRY", session.role))
+        }
         ScanEntries { .. }
         | ScanAccounts { .. }
         | GetBalance { .. }

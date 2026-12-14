@@ -603,6 +603,7 @@ fn apply_domain_filter(plan: LogicalPlan, domain: Option<String>) -> LogicalPlan
         LogicalPlan::ScanEntries {
             filter,
             projections,
+            limit,
         } => {
             // Only inject if no existing domain filter already present.
             let filter = match filter {
@@ -613,11 +614,13 @@ fn apply_domain_filter(plan: LogicalPlan, domain: Option<String>) -> LogicalPlan
             LogicalPlan::ScanEntries {
                 filter,
                 projections,
+                limit,
             }
         }
         LogicalPlan::ScanLedgerLines {
             filter,
             projections,
+            limit,
         } => {
             let filter = match filter {
                 Some(EntryFilter::ByDomain(_)) => Some(EntryFilter::ByDomain(d)),
@@ -627,11 +630,13 @@ fn apply_domain_filter(plan: LogicalPlan, domain: Option<String>) -> LogicalPlan
             LogicalPlan::ScanLedgerLines {
                 filter,
                 projections,
+                limit,
             }
         }
         LogicalPlan::ScanAccounts {
             filter,
             projections,
+            limit,
         } => {
             let filter = match filter {
                 Some(EntryFilter::ByDomain(_)) => Some(EntryFilter::ByDomain(d)),
@@ -641,6 +646,7 @@ fn apply_domain_filter(plan: LogicalPlan, domain: Option<String>) -> LogicalPlan
             LogicalPlan::ScanAccounts {
                 filter,
                 projections,
+                limit,
             }
         }
         other => other,

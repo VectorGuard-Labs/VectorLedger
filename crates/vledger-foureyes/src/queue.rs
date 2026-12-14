@@ -20,6 +20,11 @@ use uuid::Uuid;
 use crate::error::FourEyesError;
 use crate::record::{ApprovalRecord, ApprovalStatus};
 
+/// Compare two principals case-insensitively, ignoring surrounding whitespace.
+fn same_principal(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
 /// Four-eyes approval queue.  Thread-safe — wrap in `Arc` to share.
 pub struct FourEyesQueue {
     dir: PathBuf,
@@ -139,7 +144,7 @@ impl FourEyesQueue {
 
         let mut record = self.get_pending(approval_id)?;
 
-        if record.submitter_id == approver_id {
+        if same_principal(&record.submitter_id, &approver_id) {
             return Err(FourEyesError::SelfApproval(approver_id));
         }
 
@@ -181,7 +186,7 @@ impl FourEyesQueue {
 
         let mut record = self.get_pending(approval_id)?;
 
-        if record.submitter_id == approver_id {
+        if same_principal(&record.submitter_id, &approver_id) {
             return Err(FourEyesError::SelfApproval(approver_id));
         }
 
