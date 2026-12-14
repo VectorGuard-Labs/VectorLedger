@@ -25,6 +25,8 @@
 #[cfg(test)]
 mod bypass_tests;
 pub mod error;
+#[cfg(test)]
+mod hardening_tests;
 pub mod queue;
 #[cfg(test)]
 mod queue_tests;

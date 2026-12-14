@@ -33,6 +33,8 @@
 mod adversarial_tests;
 pub mod error;
 pub mod executor;
+#[cfg(test)]
+mod filter_correctness_tests;
 pub mod optimizer;
 pub mod parser;
 pub mod planner;

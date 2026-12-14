@@ -36,6 +36,8 @@ pub mod error;
 #[cfg(test)]
 mod fault_injection_tests;
 #[cfg(test)]
+mod hardening_tests;
+#[cfg(test)]
 mod invariant_tests;
 pub mod lockfile;
 #[cfg(test)]

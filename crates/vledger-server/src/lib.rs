@@ -3,6 +3,8 @@
 pub mod alert;
 pub mod auth;
 #[cfg(test)]
+mod auth_hardening_tests;
+#[cfg(test)]
 mod auth_tests;
 pub mod config;
 pub mod error;

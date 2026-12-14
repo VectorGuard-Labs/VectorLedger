@@ -749,3 +749,7 @@ async fn execute_admin(cmd: AdminCommand, user_store: &Arc<UserStore>) -> Respon
         }
     }
 }
+
+#[cfg(test)]
+#[path = "handler_tests.rs"]
+mod handler_tests;
