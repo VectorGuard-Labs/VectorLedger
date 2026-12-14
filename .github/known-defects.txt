@@ -1,0 +1,10 @@
+# Known-defect quarantine baseline.
+#
+# Every entry is a test marked `#[ignore = "DEFECT …"]` in the source tree.
+# Format: crates/path/to/file.rs::test_name
+#
+# The ratchet in scripts/check-known-defects.sh fails when:
+#   * a defect test is quarantined but not listed here, or
+#   * an entry here no longer exists (fix landed — delete the entry).
+#
+# This file is intentionally empty: no known defects are quarantined.

@@ -1,8 +1,8 @@
 # .github/workflows/ci.yml
 #
 # Runs on every push to main and every pull request.
-# Checks: format, clippy lints, full test suite, cargo audit,
-#         dependency review (PR-only), and secret scanning (gitleaks).
+# Checks: format, clippy lints, full test suite, known-defect ratchet,
+#         cargo audit, dependency review (PR-only), secret scanning (gitleaks).
 
 name: CI
 
@@ -52,6 +52,20 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+  # ── Known-defect quarantine ratchet ────────────────────────────────────────
+  # Quarantined defect tests (`#[ignore = "DEFECT …"]`) are allowed only when
+  # listed in .github/known-defects.txt.  The job fails if a new defect test is
+  # quarantined, or if a baseline entry is stale because its fix landed.
+  known-defects:
+    name: Known-defect ratchet
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check quarantine baseline
+        run: bash scripts/check-known-defects.sh
 
   # ── Formal verification (Kani proof harnesses) ─────────────────────────────
   # Exhaustively verifies 21 proof harnesses covering:
