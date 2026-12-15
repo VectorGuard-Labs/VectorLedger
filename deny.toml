@@ -1,0 +1,69 @@
+# cargo-deny configuration for VectorLedger.
+#
+# Run locally:   cargo deny check
+# CI:            .github/workflows/ci.yml → supply-chain job
+#
+# Four independent checks:
+#   advisories — known vulnerabilities and yanked crates
+#   licenses   — every dependency licence must be on the allow-list
+#   bans       — duplicate/wildcard dependency hygiene
+#   sources    — only crates.io is allowed as a registry
+
+[graph]
+# Check every target the workspace supports.
+targets = []
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+# A yanked crate may disappear from crates.io at any time; fail the build.
+yanked = "deny"
+# Unmaintained crates without a security vulnerability are accepted with a
+# documented rationale in audit.toml.  Keep the two lists in sync.
+ignore = [
+    "RUSTSEC-2025-0141", # bincode — on-disk WAL format, migration tracked in ADR 0004
+    "RUSTSEC-2025-0134", # rustls-pemfile — feature-complete transitive dependency
+    "RUSTSEC-2026-0543", # chrono — no replacement without a storage-format change
+]
+
+[licenses]
+version = 2
+# Permissive licences only.  GPL/AGPL/LGPL are incompatible with BUSL-1.1
+# distribution and must be rejected.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "BUSL-1.1",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "NCSA",
+    "OpenSSL",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+# Wildcards are unavoidable for the vledger-* workspace members: they are
+# consumed as path dependencies and never fetched from a registry.  Every
+# third-party dependency pins an explicit semver requirement.
+wildcards = "allow"
+# Duplicate dependency trees are a warning, not a failure — the workspace
+# intentionally pins several major versions during upgrades.
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

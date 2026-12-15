@@ -1,11 +1,10 @@
 //! Hardening tests added during the VectorGuard TestAssure audit.
 //!
-//! Each test states the business rule it protects.  Tests marked
-//! `#[ignore]` document confirmed production defects that were found during
-//! the audit; they assert the *correct* behaviour and therefore fail against
-//! the current implementation.  They are kept in the repository so the
-//! defects stay visible and the tests can be enabled once production code is
-//! corrected (production code was intentionally not modified by the audit).
+//! Each test states the business rule it protects.  The defect tests were
+//! originally quarantined with `#[ignore]` because production code was not
+//! modified by the audit; the underlying defects were fixed during the audit
+//! window and the quarantine was removed, so every test in this module is now
+//! active.
 
 #[cfg(test)]
 mod tests {
@@ -338,6 +337,33 @@ mod tests {
             discrepancies.is_empty(),
             "healthy ledger must reconcile cleanly, got {discrepancies:?}"
         );
+    }
+
+    #[test]
+    fn check_financial_invariants_holds_on_a_balanced_ledger() {
+        let (_dir, mut store) = setup();
+        let (cash, rev) = accounts(&mut store);
+        for _ in 0..3 {
+            post(&mut store, cash, rev, 1_000).unwrap();
+        }
+        assert!(
+            store.check_financial_invariants().is_ok(),
+            "the global ledger equation must hold after balanced postings"
+        );
+    }
+
+    #[test]
+    fn check_financial_invariants_holds_after_a_reversal() {
+        let (_dir, mut store) = setup();
+        let (cash, rev) = accounts(&mut store);
+        let seq = post(&mut store, cash, rev, 1_000).unwrap();
+        let entry_id = store.get_entry_by_sequence(seq).unwrap().id;
+        store.reverse_entry(entry_id, "reversal", "test").unwrap();
+        assert!(
+            store.check_financial_invariants().is_ok(),
+            "a reversal must not break the global ledger equation"
+        );
+        assert_eq!(store.balance(&cash), 0, "balanced reversal nets to zero");
     }
 
     #[test]

@@ -1,14 +1,12 @@
 //! SQL filter / projection correctness tests added during the VectorGuard
 //! TestAssure audit.
 //!
-//! The audit found that several planner filters are silently dropped by the
-//! executor's full-scan fallback, so a query that appears to filter returns
+//! The audit found that several planner filters were silently dropped by the
+//! executor's full-scan fallback, so a query that appears to filter returned
 //! **all** rows.  A database that silently returns unfiltered financial data
-//! is worse than one that errors, so each case is pinned by a test.
-//!
-//! Tests marked `#[ignore]` assert the correct behaviour and fail against the
-//! current implementation; they document confirmed defects.  Production code
-//! was intentionally not modified by the audit.
+//! is worse than one that errors, so each case is pinned by a test.  The
+//! defects were fixed during the audit window and the quarantine on these
+//! tests has been removed.
 
 #[cfg(test)]
 mod tests {

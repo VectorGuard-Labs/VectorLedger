@@ -3,15 +3,14 @@
 //! These cover two security-critical behaviours that had **no tests at all**
 //! before the audit:
 //!
-//! * `apply_domain_filter` — the only per-tenant read isolation mechanism in
-//!   the server.  A restricted user must never observe rows from another
-//!   domain, regardless of the SQL they send.
+//! * Tenant access scoping (`AccessScope`) — a restricted user must never
+//!   observe rows from another domain, regardless of the SQL they send.
 //! * `check_plan_privilege` — the per-statement RBAC gate at the handler
 //!   layer.
 //!
-//! Tests marked `#[ignore]` assert the correct behaviour and fail against the
-//! current implementation; they document confirmed defects.  Production code
-//! was intentionally not modified by the audit.
+//! The defect tests in this module were originally quarantined with
+//! `#[ignore]`; the underlying defects were fixed during the audit and the
+//! quarantine was removed.
 
 #[cfg(test)]
 mod tests {
@@ -240,6 +239,48 @@ mod tests {
         assert!(
             check_plan_privilege(&session(Role::Operator), &plan).is_ok(),
             "operator role must be allowed to post journal entries"
+        );
+    }
+
+    #[test]
+    fn operator_role_can_create_accounts() {
+        let plan = plan(
+            "INSERT INTO accounts (code, name, account_type, currency) \
+             VALUES ('X', 'X', 'Asset', 'USD')",
+        );
+        assert!(
+            check_plan_privilege(&session(Role::Operator), &plan).is_ok(),
+            "operator role must be allowed to create accounts"
+        );
+    }
+
+    #[test]
+    fn auditor_role_cannot_post_entries() {
+        let plan = plan(
+            "INSERT INTO ledger (description, debit_account, credit_account, amount, currency) \
+             VALUES ('x', 'a', 'b', 100, 'USD')",
+        );
+        assert!(
+            check_plan_privilege(&session(Role::Auditor), &plan).is_err(),
+            "auditor role must be read/verify only"
+        );
+    }
+
+    #[test]
+    fn auditor_role_can_verify_a_single_entry() {
+        let plan = plan("SELECT VERIFY_ENTRY(1)");
+        assert!(
+            check_plan_privilege(&session(Role::Auditor), &plan).is_ok(),
+            "auditor role must be allowed to run VERIFY_ENTRY"
+        );
+    }
+
+    #[test]
+    fn readonly_role_cannot_request_a_merkle_root() {
+        let plan = plan("SELECT MERKLE_ROOT(1)");
+        assert!(
+            check_plan_privilege(&session(Role::ReadOnly), &plan).is_err(),
+            "read-only role must not be allowed to run MERKLE_ROOT"
         );
     }
 

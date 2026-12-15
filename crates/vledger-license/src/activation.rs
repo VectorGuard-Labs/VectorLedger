@@ -44,6 +44,7 @@ pub async fn supervise_licensed_service<F, Fut, E>(
     let mut running: Option<RunningListener> = None;
     let mut running_license: Option<LicenseStore> = None;
 
+    #[allow(unused_assignments)]
     loop {
         let license = licenses.borrow_and_update().clone();
         let entitled = license.has_feature(&feature);

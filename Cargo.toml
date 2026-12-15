@@ -42,13 +42,14 @@ tokio          = { version = "1.45.1",  features = ["full"] }
 
 # Serialization
 serde          = { version = "1.0.219", features = ["derive"] }
-serde_json     = { version = "1.0.140" }
+serde_json     = { version = "1.0.157" }
 bincode        = { version = "2.0.1", features = ["serde"] }
 
 # Cryptography
 blake3         = { version = "1.8.2" }
 aes-gcm        = { version = "0.10.3" }
-ed25519-dalek  = { version = "2.1.1",   features = ["rand_core", "serde"] }
+ed25519-dalek  = { version = "3.0.0",   features = ["rand_core", "serde"] }
+getrandom      = { version = "0.4", features = ["sys_rng"] }
 x25519-dalek   = { version = "2.0.1" }
 argon2         = { version = "0.5.3" }
 rand           = { version = "0.8.5" }

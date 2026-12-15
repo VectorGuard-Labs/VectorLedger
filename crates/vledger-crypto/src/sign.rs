@@ -5,7 +5,10 @@
 //! trusting the server.
 
 use ed25519_dalek::{Signature as DalekSig, Signer, SigningKey, Verifier, VerifyingKey};
-use rand::rngs::OsRng;
+// ed25519-dalek 3 uses rand_core 0.10's fallible `TryRng` API.  Wrap the OS
+// generator with `UnwrapErr` so the infallible `CryptoRng` bound is satisfied.
+use getrandom::rand_core::UnwrapErr;
+use getrandom::SysRng;
 use serde::{Deserialize, Serialize};
 use zeroize::ZeroizeOnDrop;
 
@@ -21,7 +24,8 @@ pub struct DbSigningKey {
 impl DbSigningKey {
     /// Generate a fresh random keypair using the OS CSPRNG.
     pub fn generate() -> Self {
-        let key = SigningKey::generate(&mut OsRng);
+        let mut csprng = UnwrapErr(SysRng);
+        let key = SigningKey::generate(&mut csprng);
         Self { inner: key }
     }
 

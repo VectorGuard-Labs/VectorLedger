@@ -12,9 +12,8 @@
 //! * the CRC-32 and Ed25519 commit signature are enforced on read;
 //! * sequence numbers do not go backwards across a reopen.
 //!
-//! Tests marked `#[ignore]` assert correct behaviour that the current
-//! implementation violates; they document confirmed defects.  Production code
-//! was intentionally not modified by the audit.
+//! The defect tests were quarantined while production code was unchanged; the
+//! defects were fixed during the audit window and the quarantine was removed.
 
 #[cfg(test)]
 mod tests {

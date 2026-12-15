@@ -1,0 +1,13 @@
+# Pinned Rust toolchain for reproducible builds.
+#
+# Every contributor and CI runner uses exactly this toolchain.  `rustup`
+# installs it automatically when entering the repository, and CI installs it
+# with `rustup show`.
+#
+# `rust-version` in the workspace Cargo.toml (currently 1.80) is the minimum
+# supported version; this file pins the version used to build and test.
+
+[toolchain]
+channel = "1.89.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
