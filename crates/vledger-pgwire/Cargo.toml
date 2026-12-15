@@ -25,3 +25,6 @@ chrono          = { workspace = true }
 uuid            = { workspace = true }
 blake3          = { workspace = true }
 hex             = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

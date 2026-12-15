@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { Row, VledgerError } from "../types";
+import { Row, VledgerConnectionError, VledgerError } from "../types";
 import type { VledgerRawResponse } from "../types";
 
 // ── Row tests ────────────────────────────────────────────────────────────────
@@ -172,5 +172,73 @@ describe("VledgerClient authentication", () => {
 
   it("requires username and password together", async () => {
     await assert.rejects(VledgerClient.connect({ tls: false, username: "alice" }), VledgerAuthError);
+  });
+
+  it("rejects a password without a username", async () => {
+    await assert.rejects(VledgerClient.connect({ tls: false, password: "s3cr3t" }), VledgerAuthError);
+  });
+});
+
+describe("VledgerClient TLS policy", () => {
+  it("refuses a non-loopback connection without a CA certificate", () => {
+    assert.throws(
+      () => VledgerClient.connect({ host: "ledger.example.com", tls: true }),
+      (e: unknown) =>
+        e instanceof VledgerConnectionError && /tlsCaCert/.test((e as Error).message),
+    );
+  });
+
+  it("allows a non-loopback connection when verification is explicitly disabled", () => {
+    // Policy check passes; the connection itself fails (nothing is listening),
+    // which is a connection error rather than a configuration error.
+    const p = VledgerClient.connect({
+      host: "127.0.0.1",
+      port: 1,
+      tls: true,
+      rejectUnauthorized: false,
+    });
+    return assert.rejects(p, VledgerConnectionError);
+  });
+});
+
+describe("VledgerClient account validation", () => {
+  it("rejects SQL injection attempts in balance()", async () => {
+    const s = await authServer();
+    const db = await VledgerClient.connect({
+      port: s.port,
+      tls: false,
+      username: "alice",
+      password: "s3cr3t",
+    });
+    try {
+      for (const bad of ["CASH' OR '1'='1", "CASH; DROP TABLE ledger", "", "a".repeat(129), "a b"]) {
+        await assert.rejects(db.balance(bad), VledgerError, bad);
+      }
+    } finally {
+      db.close();
+      s.close();
+    }
+  });
+
+  it("accepts a domain-qualified account code", async () => {
+    const s = await authServer();
+    const db = await VledgerClient.connect({
+      port: s.port,
+      tls: false,
+      username: "alice",
+      password: "s3cr3t",
+    });
+    try {
+      // The fake server answers every query with a single `n` column, so the
+      // balance lookup fails after validation — proving validation passed.
+      await assert.rejects(
+        db.balance("prod:CASH-1.USD"),
+        (e: unknown) =>
+          /Column 'balance' not found|No balance returned/.test((e as Error).message),
+      );
+    } finally {
+      db.close();
+      s.close();
+    }
   });
 });

@@ -10,7 +10,14 @@ import threading
 import unittest
 from unittest.mock import MagicMock
 
-from vledger_client import VledgerClient, VledgerError, VledgerAuthError, QueryResult, Row
+from vledger_client import (
+    VledgerClient,
+    VledgerConnectionError,
+    VledgerError,
+    VledgerAuthError,
+    QueryResult,
+    Row,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -225,6 +232,59 @@ class TestAuth(unittest.TestCase):
     def test_username_without_password_rejected(self):
         with self.assertRaises(ValueError):
             VledgerClient(username="alice")
+
+    def test_password_without_username_rejected(self):
+        with self.assertRaises(ValueError):
+            VledgerClient(password="s3cr3t")
+
+    def test_failed_login_drops_the_socket(self):
+        client = VledgerClient("127.0.0.1", self.srv.port, tls=False,
+                               username="alice", password="wrong")
+        with self.assertRaises(VledgerAuthError):
+            client._connect()
+        self.assertIsNone(client._sock, "failed login must not leave a live socket")
+
+
+class TestTlsPolicy(unittest.TestCase):
+    def test_non_loopback_without_ca_is_refused(self):
+        client = VledgerClient("ledger.example.com", 5433, tls=True)
+        with self.assertRaises(VledgerConnectionError) as ctx:
+            client._connect()
+        self.assertIn("tls_ca_cert", str(ctx.exception))
+        self.assertIsNone(client._sock, "no socket may be opened before TLS policy passes")
+
+    def test_loopback_without_ca_only_warns(self):
+        # No server is listening; the policy check must pass and the failure
+        # must be a connection error rather than a policy error.
+        client = VledgerClient("127.0.0.1", 1, tls=True)
+        with self.assertWarns(UserWarning):
+            with self.assertRaises((OSError, VledgerConnectionError)):
+                client._connect()
+
+
+class TestAccountValidation(unittest.TestCase):
+    def test_balance_rejects_injection(self):
+        client = VledgerClient(tls=False)
+        for bad in ["CASH' OR '1'='1", "CASH; DROP TABLE ledger", "", "A" * 129, "a b"]:
+            with self.assertRaises(VledgerError, msg=bad):
+                client.balance(bad)
+
+    def test_balance_accepts_domain_qualified_code(self):
+        data = _ok_response(columns=["balance"], rows=[[500]], rows_affected=1)
+        client = _mock_client(data)
+        self.assertEqual(client.balance("prod:CASH-1.USD"), 500)
+
+    def test_query_without_connection_raises(self):
+        client = VledgerClient(tls=False)
+        with self.assertRaises(VledgerConnectionError):
+            client.query("SELECT 1")
+
+    def test_server_close_raises_connection_error(self):
+        client = _mock_client(_ok_response())
+        client._sock.recv.side_effect = [b""]
+        with self.assertRaises(VledgerConnectionError):
+            client.query("SELECT 1")
+        self.assertIsNone(client._sock, "a dropped connection must not be reused")
 
 
 if __name__ == "__main__":

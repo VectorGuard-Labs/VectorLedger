@@ -53,6 +53,47 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+  # ── Client SDKs (Python, TypeScript) ───────────────────────────────────────
+  # Exercises the shipped client libraries against their protocol-level
+  # contract: authentication handshake, token propagation, TLS policy for
+  # non-loopback hosts, and the account-identifier injection guard.
+  sdk-clients:
+    name: Client SDKs
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install pytest
+        run: python -m pip install --upgrade pip pytest
+
+      - name: Python client tests
+        working-directory: clients/python
+        run: python -m pytest -q
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: clients/typescript/package-lock.json
+
+      - name: Install TypeScript client dependencies
+        working-directory: clients/typescript
+        run: npm ci
+
+      - name: Type-check, build and test TypeScript client
+        working-directory: clients/typescript
+        run: |
+          npx tsc --noEmit
+          npm run build
+          npm test
+
   # ── Known-defect quarantine ratchet ────────────────────────────────────────
   # Quarantined defect tests (`#[ignore = "DEFECT …"]`) are allowed only when
   # listed in .github/known-defects.txt.  The job fails if a new defect test is

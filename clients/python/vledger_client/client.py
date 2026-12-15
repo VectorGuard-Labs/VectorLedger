@@ -201,7 +201,9 @@ class VledgerClient:
         return c
 
     def _connect(self) -> None:
-        raw = socket.create_connection((self._host, self._port), timeout=self._timeout)
+        # Resolve TLS policy before opening a socket: a misconfigured client
+        # must fail with a clear configuration error, not a network error.
+        ctx: Optional[ssl.SSLContext] = None
         if self._tls:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             ctx.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -232,6 +234,9 @@ class VledgerClient:
                         "Provide the server CA certificate via the tls_ca_cert parameter. "
                         "Example: VledgerClient(host='...', tls_ca_cert='/etc/vledger/ca.crt')"
                     )
+
+        raw = socket.create_connection((self._host, self._port), timeout=self._timeout)
+        if ctx is not None:
             self._sock = ctx.wrap_socket(raw, server_hostname=self._host)
         else:
             self._sock = raw
@@ -361,7 +366,9 @@ class VledgerClient:
             try:
                 self._sock.sendall(request.encode("utf-8"))
                 response_line = self._read_line()
-            except (OSError, ssl.SSLError) as exc:
+            except (OSError, ssl.SSLError, VledgerConnectionError) as exc:
+                # The connection is unusable after any transport failure; drop
+                # it so a later call fails fast instead of reusing a dead socket.
                 self._sock = None
                 raise VledgerConnectionError(f"Connection lost: {exc}") from exc
 
