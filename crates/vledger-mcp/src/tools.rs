@@ -1868,3 +1868,235 @@ fn tool_execute_correction(
 
     Ok(ok_text(out))
 }
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, RwLock};
+    use std::time::{Duration, SystemTime};
+
+    use vledger_server::auth::Role;
+
+    use super::*;
+
+    fn session(role: Role) -> Session {
+        Session {
+            username: "tester".into(),
+            role,
+            token: "test-token".into(),
+            expires_at: SystemTime::now() + Duration::from_secs(3600),
+            domain_filter: None,
+        }
+    }
+
+    fn ledger() -> (tempfile::TempDir, Arc<RwLock<LedgerStore>>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("wal")).unwrap();
+        std::fs::create_dir_all(dir.path().join("pages")).unwrap();
+        let store = LedgerStore::open(dir.path()).unwrap();
+        (dir, Arc::new(RwLock::new(store)))
+    }
+
+    fn text(result: &Value) -> String {
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[test]
+    fn iso8601_validation_accepts_supported_forms() {
+        for ok in [
+            "2026-01-01",
+            "2026-12-31",
+            "2026-01-01T12:30:00Z",
+            "2026-01-01T12:30:00+01:00",
+        ] {
+            validate_iso8601_timestamp(ok).unwrap_or_else(|e| panic!("{ok} rejected: {e}"));
+        }
+    }
+
+    #[test]
+    fn iso8601_validation_rejects_injection_and_malformed_input() {
+        for bad in [
+            "",
+            "2026-01-01' OR '1'='1",
+            "2026-01-01; DROP TABLE ledger",
+            "2026/01/01",
+            "26-01-01",
+            "2026-01-01T00:00:00.000Z",
+            "2026-01-01 00:00:00",
+            "2026-01-01T00:00:00Zjunk",
+            "2026-01-01T00:00:00Zextra-padding-here",
+        ] {
+            assert!(
+                validate_iso8601_timestamp(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn escape_like_quotes_wildcards_and_quotes() {
+        assert_eq!(escape_like("100%"), "100\\%");
+        assert_eq!(escape_like("a_b"), "a\\_b");
+        assert_eq!(escape_like("back\\slash"), "back\\\\slash");
+        assert_eq!(escape_like("O'Brien"), "O''Brien");
+    }
+
+    #[test]
+    fn unknown_tools_are_rejected() {
+        let (_dir, _ledger) = ledger();
+        let err = dispatch_tool(
+            "delete_everything",
+            &json!({}),
+            &_ledger,
+            &session(Role::Admin),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Unknown tool"), "{err}");
+    }
+
+    #[test]
+    fn every_advertised_tool_is_dispatchable() {
+        let tools = crate::tool_list();
+        let names: Vec<&str> = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+
+        assert!(
+            names.len() >= 15,
+            "expected the full tool surface, got {names:?}"
+        );
+        for expected in [
+            "query_ledger",
+            "post_entry",
+            "get_balance",
+            "list_accounts",
+            "query_ledger_lines",
+            "verify_chain",
+            "merkle_root",
+            "explain_balance",
+            "reconcile_account",
+            "find_policy_violations",
+            "summarize_period",
+            "audit_report",
+            "resolve_account",
+            "propose_correction",
+            "execute_correction",
+        ] {
+            assert!(names.contains(&expected), "tool_list is missing {expected}");
+        }
+        for tool in tools["tools"].as_array().unwrap() {
+            assert!(
+                tool["inputSchema"]["type"] == "object",
+                "every tool needs an object inputSchema: {tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn privileged_tools_are_advertised_with_their_required_fields() {
+        let tools = crate::tool_list();
+        let by_name = |name: &str| {
+            tools["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"))
+                .clone()
+        };
+
+        let post = by_name("post_entry");
+        let required: Vec<&str> = post["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for field in ["description", "debit_account", "credit_account", "amount"] {
+            assert!(required.contains(&field), "post_entry must require {field}");
+        }
+
+        let query = by_name("query_ledger");
+        assert_eq!(query["inputSchema"]["required"][0], "sql");
+    }
+
+    #[test]
+    fn post_entry_rejects_non_positive_amounts() {
+        let (_dir, ledger) = ledger();
+        for amount in [0, -1, -100] {
+            let result = dispatch_tool(
+                "post_entry",
+                &json!({
+                    "description": "invalid",
+                    "debit_account": "A",
+                    "credit_account": "B",
+                    "amount": amount,
+                    "currency": "USD",
+                }),
+                &ledger,
+                &session(Role::Operator),
+            )
+            .unwrap();
+            assert_eq!(result["isError"], Value::Bool(true), "amount {amount}");
+            assert!(text(&result).contains("positive integer"));
+        }
+    }
+
+    #[test]
+    fn post_entry_requires_its_mandatory_arguments() {
+        let (_dir, ledger) = ledger();
+        let err =
+            dispatch_tool("post_entry", &json!({}), &ledger, &session(Role::Operator)).unwrap_err();
+        assert!(err.to_string().contains("description"), "{err}");
+    }
+
+    #[test]
+    fn read_only_sessions_cannot_write_through_tools() {
+        let (_dir, ledger) = ledger();
+        let result = dispatch_tool(
+            "post_entry",
+            &json!({
+                "description": "should be denied",
+                "debit_account": "A",
+                "credit_account": "B",
+                "amount": 100,
+                "currency": "USD",
+            }),
+            &ledger,
+            &session(Role::ReadOnly),
+        )
+        .unwrap();
+
+        assert_eq!(result["isError"], Value::Bool(true));
+        let message = text(&result);
+        assert!(
+            message.contains("Permission denied") || message.contains("Failed to post entry"),
+            "unexpected message: {message}"
+        );
+    }
+
+    #[test]
+    fn query_tool_reports_sql_and_plan_errors_without_panicking() {
+        let (_dir, ledger) = ledger();
+        let session = session(Role::Auditor);
+
+        let bad_sql = query_tool("SELEC nonsense", &ledger, &session);
+        assert_eq!(bad_sql["isError"], Value::Bool(true));
+        assert!(text(&bad_sql).contains("Query failed"));
+
+        let unknown_table = query_tool("SELECT * FROM missing_table", &ledger, &session);
+        assert_eq!(unknown_table["isError"], Value::Bool(true));
+        assert!(text(&unknown_table).contains("Query failed"));
+    }
+
+    fn query_tool(sql: &str, ledger: &Arc<RwLock<LedgerStore>>, session: &Session) -> Value {
+        tool_query_ledger(&json!({ "sql": sql }), ledger, session).unwrap()
+    }
+}

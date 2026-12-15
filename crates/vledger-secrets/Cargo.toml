@@ -30,3 +30,6 @@ blake3          = { workspace = true }
 chrono          = { workspace = true }
 subtle          = { version = "2.6.1" }
 base64          = { version = "0.22.1" }
+
+[dev-dependencies]
+tempfile = { workspace = true }

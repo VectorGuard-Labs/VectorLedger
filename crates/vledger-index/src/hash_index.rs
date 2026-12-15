@@ -40,3 +40,47 @@ impl Default for HashIndex {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loc(page_id: u64, slot_id: u16) -> RowLocation {
+        RowLocation { page_id, slot_id }
+    }
+
+    #[test]
+    fn insert_and_get_round_trips() {
+        let mut idx = HashIndex::new();
+        idx.insert(b"a".to_vec(), loc(1, 0));
+        assert_eq!(idx.get(b"a"), Some(&vec![loc(1, 0)]));
+        assert_eq!(idx.get(b"missing"), None);
+    }
+
+    #[test]
+    fn duplicate_keys_accumulate_locations() {
+        let mut idx = HashIndex::new();
+        idx.insert(b"a".to_vec(), loc(1, 0));
+        idx.insert(b"a".to_vec(), loc(2, 3));
+        assert_eq!(idx.get(b"a"), Some(&vec![loc(1, 0), loc(2, 3)]));
+        assert_eq!(idx.len(), 1, "one key with two locations");
+    }
+
+    #[test]
+    fn remove_all_returns_and_forgets_every_location() {
+        let mut idx = HashIndex::new();
+        idx.insert(b"a".to_vec(), loc(1, 0));
+        idx.insert(b"a".to_vec(), loc(2, 0));
+        assert_eq!(idx.remove_all(b"a"), Some(vec![loc(1, 0), loc(2, 0)]));
+        assert!(idx.is_empty());
+        assert_eq!(idx.remove_all(b"a"), None, "second removal is a no-op");
+    }
+
+    #[test]
+    fn empty_and_default_indexes_behave_the_same() {
+        let idx = HashIndex::default();
+        assert!(idx.is_empty());
+        assert_eq!(idx.len(), 0);
+        assert_eq!(idx.get(b"anything"), None);
+    }
+}

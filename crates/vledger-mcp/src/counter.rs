@@ -220,3 +220,97 @@ impl std::error::Error for QueryLimitError {}
 fn current_month_str() -> String {
     chrono::Utc::now().format("%Y-%m").to_string()
 }
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open(dir: &Path, limit: u64) -> AgentQueryCounter {
+        AgentQueryCounter::open(dir, limit).unwrap()
+    }
+
+    #[test]
+    fn a_fresh_counter_starts_at_zero() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let counter = open(dir.path(), LIMIT_STARTER);
+        assert_eq!(counter.count(), 0);
+        assert_eq!(counter.limit(), LIMIT_STARTER);
+        assert_eq!(counter.remaining(), Some(LIMIT_STARTER));
+        assert!(!counter.is_over_limit());
+    }
+
+    #[test]
+    fn consume_increments_and_persists_the_count() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut counter = open(dir.path(), LIMIT_GROWTH);
+        counter.consume().unwrap();
+        counter.consume().unwrap();
+        assert_eq!(counter.count(), 2);
+        assert_eq!(counter.remaining(), Some(LIMIT_GROWTH - 2));
+
+        let reloaded = open(dir.path(), LIMIT_GROWTH);
+        assert_eq!(reloaded.count(), 2, "count must survive a restart");
+    }
+
+    #[test]
+    fn the_limit_is_enforced_and_reports_usage() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut counter = open(dir.path(), 2);
+        counter.consume().unwrap();
+        counter.consume().unwrap();
+        assert!(counter.is_over_limit());
+        assert_eq!(counter.remaining(), Some(0));
+
+        let err = counter.consume().unwrap_err();
+        assert_eq!(err.limit, 2);
+        assert_eq!(err.used, 2);
+        assert!(err.to_string().contains("2/2"), "{err}");
+        assert_eq!(counter.count(), 2, "a rejected consume must not increment");
+    }
+
+    #[test]
+    fn unlimited_counters_never_reject() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut counter = open(dir.path(), LIMIT_UNLIMITED);
+        for _ in 0..50 {
+            counter.consume().unwrap();
+        }
+        assert_eq!(counter.count(), 50);
+        assert_eq!(counter.remaining(), None);
+        assert!(!counter.is_over_limit());
+    }
+
+    #[test]
+    fn a_stale_month_resets_the_count() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("mcp_queries.json"),
+            r#"{"month":"1999-01","count":999}"#,
+        )
+        .unwrap();
+        let counter = open(dir.path(), LIMIT_STARTER);
+        assert_eq!(counter.count(), 0, "old month must reset on open");
+    }
+
+    #[test]
+    fn a_corrupt_counter_file_resets_rather_than_failing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(dir.path().join("mcp_queries.json"), "{not json").unwrap();
+        let counter = open(dir.path(), LIMIT_STARTER);
+        assert_eq!(counter.count(), 0);
+    }
+
+    #[test]
+    fn same_month_state_is_loaded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let month = current_month_str();
+        std::fs::write(
+            dir.path().join("mcp_queries.json"),
+            format!(r#"{{"month":"{month}","count":7}}"#),
+        )
+        .unwrap();
+        assert_eq!(open(dir.path(), LIMIT_STARTER).count(), 7);
+    }
+}

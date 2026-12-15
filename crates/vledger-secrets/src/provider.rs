@@ -1473,3 +1473,333 @@ impl MasterKeyProvider for RemotePyHsmProvider {
         )
     }
 }
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex_key(seed: u8) -> String {
+        hex::encode([seed; 32])
+    }
+
+    // ── Hex / base64 key parsing ──────────────────────────────────────────
+
+    #[test]
+    fn parse_hex_key_accepts_exactly_64_hex_chars() {
+        let key = parse_hex_key(&hex_key(0xab)).unwrap();
+        assert_eq!(*key, [0xab; 32]);
+    }
+
+    #[test]
+    fn parse_hex_key_rejects_wrong_length() {
+        for bad in ["", "ab", &hex_key(1)[..62], &format!("{}00", hex_key(1))] {
+            let err = parse_hex_key(bad).unwrap_err();
+            assert!(
+                matches!(err, SecretsError::InvalidKeyLength { .. }),
+                "expected InvalidKeyLength for {bad:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_hex_key_rejects_non_hex_characters() {
+        let mut bad = hex_key(1);
+        bad.replace_range(0..2, "zz");
+        assert!(matches!(
+            parse_hex_key(&bad).unwrap_err(),
+            SecretsError::HexDecode(_)
+        ));
+    }
+
+    #[test]
+    fn decode_kms_key_accepts_standard_base64() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let b64 = STANDARD.encode([7u8; 32]);
+        assert_eq!(*decode_kms_key(&b64).unwrap(), [7u8; 32]);
+    }
+
+    #[test]
+    fn decode_kms_key_rejects_invalid_base64_and_wrong_length() {
+        assert!(matches!(
+            decode_kms_key("not base64!!!").unwrap_err(),
+            SecretsError::AwsKms(_)
+        ));
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let short = STANDARD.encode([0u8; 16]);
+        assert!(matches!(
+            decode_kms_key(&short).unwrap_err(),
+            SecretsError::InvalidKeyLength { got: 16 }
+        ));
+    }
+
+    // ── PyHSM wire responses ──────────────────────────────────────────────
+
+    #[test]
+    fn pyhsm_parse_response_accepts_ok_true() {
+        let resp = pyhsm_parse_response(r#"{"ok":true,"data":"abc"}"#).unwrap();
+        assert_eq!(resp["data"], "abc");
+    }
+
+    #[test]
+    fn pyhsm_parse_response_surfaces_server_errors() {
+        let err = pyhsm_parse_response(r#"{"ok":false,"error":"key not found"}"#).unwrap_err();
+        assert!(err.to_string().contains("key not found"), "{err}");
+    }
+
+    #[test]
+    fn pyhsm_parse_response_rejects_malformed_json() {
+        assert!(matches!(
+            pyhsm_parse_response("{not json").unwrap_err(),
+            SecretsError::PyHsm(_)
+        ));
+        assert!(matches!(
+            pyhsm_parse_response(r#"{"data":"x"}"#).unwrap_err(),
+            SecretsError::PyHsm(_)
+        ));
+    }
+
+    #[test]
+    fn bytes_to_key32_round_trips_the_hex_encoding() {
+        let plaintext = hex_key(0x42).into_bytes();
+        assert_eq!(*bytes_to_key32(&plaintext).unwrap(), [0x42; 32]);
+    }
+
+    #[test]
+    fn bytes_to_key32_rejects_non_utf8_and_bad_lengths() {
+        assert!(bytes_to_key32(&[0xff, 0xfe]).is_err());
+        assert!(bytes_to_key32(b"abcd").is_err());
+    }
+
+    // ── Filesystem providers ──────────────────────────────────────────────
+
+    #[test]
+    fn file_provider_generate_then_load() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("master.key");
+        let provider = FileProvider::generate(&path).unwrap();
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(contents.len(), 64, "key file must hold 64 hex characters");
+
+        let loaded = futures_lite_block_on(provider.load_master_key()).unwrap();
+        assert_eq!(hex::encode(*loaded), contents);
+    }
+
+    #[test]
+    fn file_provider_reports_a_missing_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = FileProvider {
+            path: dir.path().join("absent.key"),
+        };
+        let err = futures_lite_block_on(provider.load_master_key()).unwrap_err();
+        assert!(matches!(err, SecretsError::FileError { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn env_provider_reads_and_trims_the_variable() {
+        let var = format!("VLEDGER_TEST_KEY_{}", std::process::id());
+        std::env::set_var(&var, format!("  {}  \n", hex_key(0x11)));
+        let provider = EnvVarProvider { var: var.clone() };
+        let loaded = futures_lite_block_on(provider.load_master_key()).unwrap();
+        assert_eq!(*loaded, [0x11; 32]);
+        std::env::remove_var(&var);
+    }
+
+    #[test]
+    fn env_provider_reports_a_missing_variable() {
+        let provider = EnvVarProvider {
+            var: format!("VLEDGER_TEST_ABSENT_{}", std::process::id()),
+        };
+        let err = futures_lite_block_on(provider.load_master_key()).unwrap_err();
+        assert!(matches!(err, SecretsError::EnvVarMissing { .. }), "{err:?}");
+    }
+
+    // ── Cache HMAC seal ───────────────────────────────────────────────────
+
+    #[test]
+    fn pyhsm_cache_round_trips_and_detects_tampering() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = PyHsmProvider {
+            socket_path: "/tmp/pyhsm.sock".into(),
+            caller_id: "test".into(),
+            key_id: "vledger.master-key".into(),
+            cache_dir: Some(dir.path().to_path_buf()),
+        };
+        let cache = provider.cache_path();
+        provider.write_cache(&cache, "ciphertext-blob").unwrap();
+        assert_eq!(
+            provider.read_cache_verified(&cache).unwrap(),
+            "ciphertext-blob"
+        );
+
+        // Swap the ciphertext but keep the old HMAC.
+        std::fs::write(&cache, "tampered-blob\nstale-hmac\n").unwrap();
+        let err = provider.read_cache_verified(&cache).unwrap_err();
+        assert!(
+            err.to_string().contains("HMAC verification FAILED"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn pyhsm_cache_rejects_a_file_without_an_hmac() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = PyHsmProvider {
+            socket_path: "/tmp/pyhsm.sock".into(),
+            caller_id: "test".into(),
+            key_id: "k".into(),
+            cache_dir: Some(dir.path().to_path_buf()),
+        };
+        let cache = provider.cache_path();
+        std::fs::write(&cache, "blob-only\n").unwrap();
+        let err = provider.read_cache_verified(&cache).unwrap_err();
+        assert!(err.to_string().contains("missing HMAC line"), "{err}");
+    }
+
+    #[test]
+    fn aws_cache_round_trips_and_detects_tampering() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = AwsKmsProvider {
+            key_id: "alias/vledger".into(),
+            region: "us-east-1".into(),
+            encryption_context: std::collections::HashMap::new(),
+            cache_dir: Some(dir.path().to_path_buf()),
+        };
+        let creds = AwsCredentials {
+            access_key_id: "AKIAEXAMPLE".into(),
+            secret_access_key: "secret".into(),
+            session_token: None,
+        };
+        let cache = provider.cache_path();
+        provider.write_cache(&cache, "blob-b64", &creds).unwrap();
+        assert_eq!(
+            provider.read_cache_verified(&cache, &creds).unwrap(),
+            "blob-b64"
+        );
+
+        // A different credential set derives a different HMAC key.
+        let other = AwsCredentials {
+            access_key_id: "AKIAOTHER".into(),
+            secret_access_key: "secret".into(),
+            session_token: None,
+        };
+        let err = provider.read_cache_verified(&cache, &other).unwrap_err();
+        assert!(
+            err.to_string().contains("HMAC verification FAILED"),
+            "{err}"
+        );
+    }
+
+    // ── Config serialisation ──────────────────────────────────────────────
+
+    #[test]
+    fn key_source_config_round_trips_through_json() {
+        let cases = [
+            KeySourceConfig::Env {
+                var: "MY_KEY".into(),
+            },
+            KeySourceConfig::File {
+                path: "/etc/vledger/key".into(),
+            },
+            KeySourceConfig::Vault {
+                addr: "http://127.0.0.1:8200".into(),
+                mount: "secret".into(),
+                secret_path: "vledger/master".into(),
+                field: "value".into(),
+                namespace: Some("team-a".into()),
+            },
+            KeySourceConfig::AwsKms {
+                key_id: "alias/vledger".into(),
+                region: "eu-west-1".into(),
+                encryption_context: std::collections::HashMap::new(),
+            },
+            KeySourceConfig::PyHsm {
+                socket_path: "/tmp/pyhsm.sock".into(),
+                caller_id: "vledger".into(),
+                key_id: "vledger.master-key".into(),
+            },
+            KeySourceConfig::RemotePyHsm {
+                endpoint: "https://pyhsm.internal:8443".into(),
+                ca_cert: "/etc/pyhsm/ca.pem".into(),
+                client_cert: None,
+                client_key: None,
+                timeout_ms: 5_000,
+                max_retries: 3,
+                caller_id: "vledger".into(),
+                key_id: "vledger.master-key".into(),
+            },
+        ];
+
+        for cfg in cases {
+            let json = serde_json::to_string(&cfg).unwrap();
+            let back: KeySourceConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&back).unwrap(), json);
+        }
+    }
+
+    #[test]
+    fn config_defaults_are_applied_on_deserialisation() {
+        let cfg: KeySourceConfig = serde_json::from_str(r#"{"backend":"env"}"#).unwrap();
+        match cfg {
+            KeySourceConfig::Env { var } => assert_eq!(var, "VectorLedger_MASTER_KEY"),
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let cfg: KeySourceConfig =
+            serde_json::from_str(r#"{"backend":"py_hsm","socket_path":"/tmp/p.sock"}"#).unwrap();
+        match cfg {
+            KeySourceConfig::PyHsm {
+                caller_id, key_id, ..
+            } => {
+                assert_eq!(caller_id, "vledger");
+                assert_eq!(key_id, "vledger.master-key");
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_provider_describes_every_backend() {
+        let cfg = KeySourceConfig::Env {
+            var: "SOME_KEY".into(),
+        };
+        assert!(build_provider(&cfg, None)
+            .unwrap()
+            .description()
+            .contains("SOME_KEY"));
+
+        let cfg = KeySourceConfig::File {
+            path: "/tmp/key".into(),
+        };
+        assert!(build_provider(&cfg, None)
+            .unwrap()
+            .description()
+            .contains("/tmp/key"));
+    }
+
+    // ── Sync wrapper for async trait calls ────────────────────────────────
+    //
+    // The providers are `async`, but none of the code paths exercised here
+    // await anything: the env/file providers only touch the process
+    // environment and the filesystem.  A tiny executor keeps the tests free of
+    // a tokio runtime dependency.
+    fn futures_lite_block_on<F: std::future::Future>(fut: F) -> F::Output {
+        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+        fn noop(_: *const ()) {}
+        fn clone(_: *const ()) -> RawWaker {
+            RawWaker::new(std::ptr::null(), &VTABLE)
+        }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(fut);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(v) => v,
+            Poll::Pending => panic!("provider future unexpectedly yielded"),
+        }
+    }
+}

@@ -126,4 +126,64 @@ mod tests {
             )
             .is_err());
     }
+
+    fn loc(page_id: u64, slot_id: u16) -> RowLocation {
+        RowLocation { page_id, slot_id }
+    }
+
+    #[test]
+    fn duplicate_error_names_the_key_in_hex() {
+        let mut idx = BTreeIndex::new_unique();
+        idx.insert(vec![0xde, 0xad], loc(1, 0)).unwrap();
+        let err = idx.insert(vec![0xde, 0xad], loc(2, 0)).unwrap_err();
+        assert!(
+            matches!(err, IndexError::DuplicateKey(ref key) if key == "dead"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn non_unique_index_overwrites_the_location() {
+        let mut idx = BTreeIndex::new();
+        idx.insert(b"k".to_vec(), loc(1, 0)).unwrap();
+        idx.insert(b"k".to_vec(), loc(9, 4)).unwrap();
+        assert_eq!(idx.get(b"k"), Some(loc(9, 4)));
+        assert_eq!(idx.len(), 1, "overwrite must not duplicate the key");
+    }
+
+    #[test]
+    fn remove_drops_the_key_and_returns_its_location() {
+        let mut idx = BTreeIndex::new_unique();
+        idx.insert(b"k".to_vec(), loc(1, 0)).unwrap();
+        assert_eq!(idx.remove(b"k"), Some(loc(1, 0)));
+        assert_eq!(idx.remove(b"k"), None);
+        assert!(idx.is_empty());
+    }
+
+    #[test]
+    fn range_is_half_open_and_ordered() {
+        let mut idx = BTreeIndex::new_unique();
+        for (key, page) in [
+            (b"a".to_vec(), 1u64),
+            (b"b".to_vec(), 2),
+            (b"c".to_vec(), 3),
+            (b"d".to_vec(), 4),
+        ] {
+            idx.insert(key, loc(page, 0)).unwrap();
+        }
+
+        let keys: Vec<&[u8]> = idx.range(b"b", b"d").map(|(k, _)| k.as_slice()).collect();
+        assert_eq!(keys, vec![&b"b"[..], &b"c"[..]], "end bound is exclusive");
+
+        assert_eq!(idx.range(b"x", b"z").count(), 0, "empty range");
+        assert_eq!(idx.range(b"a", b"e").count(), 4, "full range");
+    }
+
+    #[test]
+    fn default_index_is_non_unique_and_empty() {
+        let idx = BTreeIndex::default();
+        assert!(idx.is_empty());
+        assert_eq!(idx.len(), 0);
+        assert_eq!(idx.get(b"k"), None);
+    }
 }
