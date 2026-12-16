@@ -1,6 +1,6 @@
 # VectorLedger — Production Operations Runbook
 
-**Version:** 2.0.0  
+**Version:** 2.1.0  
 **Audience:** System administrators and on-call engineers responsible for deployed VectorLedger instances.
 
 This is the operator bible for VectorLedger. Read it end-to-end before going to production.
@@ -32,6 +32,7 @@ This is the operator bible for VectorLedger. Read it end-to-end before going to 
 21. [SQL Syntax Notes and Client Compatibility](#21-sql-syntax-notes-and-client-compatibility)
 22. [Benchmarking](#22-benchmarking)
 23. [Recovery Point and Time Objectives](#23-recovery-point-and-time-objectives)
+24. [Browser Investigation Gateway](#24-browser-investigation-gateway)
 
 ---
 
@@ -47,6 +48,9 @@ This is the operator bible for VectorLedger. Read it end-to-end before going to 
 │  Port 5434 — WAL replication (if replication.json exists)│
 │  Port 3000 — MCP server HTTP+SSE (vledger mcp)           │
 └──────────────────┬───────────────────────────────────────┘
+                   │
+        Optional:  │  Port 8088 — Browser investigation gateway
+                   │  (gateway/server.mjs, Node 18+, read-only HTTP)
                    │
    ┌───────────────┴────────────────────┐
    │  vledger-data/                     │
@@ -83,6 +87,10 @@ Client → TLS 1.3 → vledger-server → SQL parse/plan/execute → vledger-led
                                                          vledger-pages (AES-256-GCM)
                                                               ↓
                                                          vledger-audit (WORM)
+
+Browser → HTTP(S) → gateway/server.mjs → TLS 1.3 → vledger-server
+  The gateway serves index.html and fixed read-only SQL. It holds no passwords
+  and writes nothing; the ledger remains the source of truth.
 ```
 
 ---
@@ -104,29 +112,29 @@ irm https://raw.githubusercontent.com/VectorGuard-Labs/VectorLedger/main/install
 
 ### Install from Release Binary
 
-Download from the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v2.0.0):
+Download from the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v2.1.0):
 
 | Platform | Filename | wget |
 |---|---|---|
-| Linux x86_64 (glibc) | `vledger-v2.0.0-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.0.0/vledger-v2.0.0-linux-x86_64.tar.gz` |
-| Linux x86_64 **musl** (fully static) | `vledger-v2.0.0-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.0.0/vledger-v2.0.0-linux-x86_64-musl.tar.gz` |
-| Linux ARM64 (glibc) | `vledger-v2.0.0-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.0.0/vledger-v2.0.0-linux-aarch64.tar.gz` |
-| Linux ARM64 **musl** (fully static) | `vledger-v2.0.0-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.0.0/vledger-v2.0.0-linux-aarch64-musl.tar.gz` |
-| macOS x86_64 | `vledger-v2.0.0-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.0.0/vledger-v2.0.0-macos-x86_64.tar.gz` |
-| macOS ARM64 (Apple Silicon) | `vledger-v2.0.0-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.0.0/vledger-v2.0.0-macos-aarch64.tar.gz` |
+| Linux x86_64 (glibc) | `vledger-v2.1.0-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-linux-x86_64.tar.gz` |
+| Linux x86_64 **musl** (fully static) | `vledger-v2.1.0-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-linux-x86_64-musl.tar.gz` |
+| Linux ARM64 (glibc) | `vledger-v2.1.0-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-linux-aarch64.tar.gz` |
+| Linux ARM64 **musl** (fully static) | `vledger-v2.1.0-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-linux-aarch64-musl.tar.gz` |
+| macOS x86_64 | `vledger-v2.1.0-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-macos-x86_64.tar.gz` |
+| macOS ARM64 (Apple Silicon) | `vledger-v2.1.0-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-macos-aarch64.tar.gz` |
 
 > **musl builds:** The `*-musl` binaries are fully statically linked — they have no dependency on glibc and run on any Linux distribution, including Alpine, distroless containers, and systems with older glibc versions. Use them for containerised deployments.
 
 **Verify before deploying:**
 ```bash
-sha256sum -c vledger-v2.0.0-checksums.txt
+sha256sum -c vledger-v2.1.0-checksums.txt
 
 cosign verify-blob \
-  --certificate vledger-v2.0.0-checksums.txt.sig.pem \
-  --signature   vledger-v2.0.0-checksums.txt.sig \
-  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v2.0.0" \
+  --certificate vledger-v2.1.0-checksums.txt.sig.pem \
+  --signature   vledger-v2.1.0-checksums.txt.sig \
+  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v2.1.0" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  vledger-v2.0.0-checksums.txt
+  vledger-v2.1.0-checksums.txt
 ```
 
 ### Build from Source
@@ -171,6 +179,16 @@ cargo build --release
    vledger sql --username admin --query "SELECT VERIFY_CHAIN()"
    ```
 
+> **v2.1.0 upgrade notes:**
+>
+> **No schema migrations or data directory changes.** Existing v1.9.5 data directories and archives remain valid. The ledger's stored rows are unchanged; the new `ledger` and `accounts` columns are computed at query time.
+>
+> **Browser investigation UI is now ledger-backed.** `index.html` uses `gateway/server.mjs` (Node 18+, no dependencies) to read a running ledger. The gateway sends only fixed, validated `SELECT`/`VERIFY_*`/`MERKLE_ROOT` statements and never writes. Start it after `vledger start`; see [Section 24](#24-browser-investigation-gateway).
+>
+> **New SQL projection columns.** `SELECT * FROM ledger` now also returns `effective_status`, `reverses_entry_id`, `reversed_by`, `approved_by`, and `prev_hash`. `SELECT * FROM accounts` now also returns `require_non_negative_balance`, `exposure_limit`, `require_four_eyes`, `legal_hold`, `parent_id`, and `created_at`. Existing column order is preserved; callers that use `SELECT *` should select explicit columns if they depend on position.
+>
+> **New tests and CI job.** Run gateway tests with `node --test gateway/server.test.mjs`. CI now has a `Browser gateway` job in addition to Rust and SDK tests.
+>
 > **v1.8.0 upgrade notes:**
 >
 > **No schema migrations or data directory changes.** This is a documentation, security-hygiene, and banking connector release. No `vledger migrate-*` commands are required.
@@ -229,9 +247,11 @@ echo $! > /var/run/vledger.pid
 > ⚠ **Network binding security notice:** Binding to `0.0.0.0` is required in many deployment architectures (behind a load balancer, inside a VPC) but must be paired with firewall rules.
 >
 > **Never expose ports 5432, 5433, 5434, or 9090 directly to the public Internet.**
+> The optional browser gateway on port 8088 must also stay behind loopback or
+> be bound with `GATEWAY_TLS_CERT` / `GATEWAY_TLS_KEY` and protected by network policy.
 > See [Security Hardening Checklist](#18-security-hardening-checklist) for required firewall rules.
 
-> **Note on `--with-proofs`:** The `MERKLE_ROOT(from_seq, to_seq)` SQL function is available at all times without any server flag. The `--with-proofs` flag is a separate, optional feature that causes every SELECT to automatically append a Merkle proof `NOTICE`. Add it only if you want automatic per-query proofs on every SELECT result.
+> **Note on `--with-proofs`:** The `MERKLE_ROOT(from_seq, to_seq)` SQL function is available at all times without any server flag. The `--with-proofs` flag is a separate, optional feature that causes every SELECT to automatically append a Merkle proof `NOTICE`. Add it only if you want automatic per-query proofs on every SELECT result. **The browser investigation gateway does not require it**: the gateway requests a proof for the entry lookup with `with_proof: true`, and R7 compares that proof with `MERKLE_ROOT(N, N)`. If a ledger returns no proof or the roots differ, the UI returns `STOP` or a Merkle failure rather than a guessed answer.
 
 ### Graceful Stop
 
@@ -1228,11 +1248,20 @@ vledger sql --server 127.0.0.1:5433 --username admin \
   --query "SELECT MERKLE_ROOT(786295)"
 ```
 
+### Browser Gateway Health
+
+```bash
+curl -s http://127.0.0.1:8088/api/health
+# {"ok":true,"service":"vledger-gateway","ledger":"127.0.0.1:5433","ledger_connected":true,"counterparty_allowlist":true,"threshold":"5000000"}
+```
+
+The value is cached from a background TLS reachability probe that never authenticates or sends SQL. If `ledger_connected` is false, inspect `ledger_error`, start `vledger start`, and confirm `VLEDGER_CA_CERT` or `VLEDGER_TLS_SERVERNAME`.
+
 ### MCP Server Health
 
 ```bash
 curl http://127.0.0.1:3000/health
-# {"ok":true,"service":"vledger-mcp","version":"1.9.5","tools":15,...}
+# {"ok":true,"service":"vledger-mcp","version":"2.1.0","tools":15,...}
 ```
 
 ### Prometheus Metrics
@@ -1887,7 +1916,7 @@ Regardless of which agent you use, you can confirm the MCP server is reachable a
 ```bash
 # Health check — returns tool count and agent query usage
 curl http://127.0.0.1:3000/health
-# {"ok":true,"service":"vledger-mcp","version":"1.9.5","tools":15,
+# {"ok":true,"service":"vledger-mcp","version":"2.1.0","tools":15,
 #  "agent_queries_used":0,"agent_queries_limit":100,"agent_queries_remaining":100}
 ```
 
@@ -2274,6 +2303,7 @@ Run through this entire checklist before going to production:
 - [ ] Port 5434 (replication) accessible only to replica hosts
 - [ ] Port 9090 (metrics) accessible only to monitoring infrastructure
 - [ ] Port 3000 (MCP) accessible only from 127.0.0.1 unless behind a TLS reverse proxy
+- [ ] Port 8088 (browser gateway) bound to 127.0.0.1, or behind GATEWAY_TLS_CERT/KEY and restricted to analyst networks
 
 **License:**
 - [ ] Install a valid `license.json`
@@ -2293,6 +2323,14 @@ Run through this entire checklist before going to production:
 - [ ] Confirm MCP server version is 1.5.5 or later (contains SQL injection fixes for date parameters and LIKE wildcards)
 - [ ] Confirm database schema is at version 2 (v1.8.0+) — verify with `vledger sql --query "PRAGMA user_version"` against the SQLite file; should return `2`
 - [ ] If running an older version, disable `summarize_period`, `audit_report`, and `resolve_account` tools via firewall or by not granting MCP access to untrusted callers until upgraded
+
+**Browser investigation gateway (if used):**
+- [ ] Run as an unprivileged service account with read access only to the ledger TLS certificate; no data-directory write access is needed
+- [ ] Use `auditor` or another account that can run `VERIFY_ENTRY`, `VERIFY_CHAIN`, and `MERKLE_ROOT`; do not share the bootstrap `admin` credential. `readonly` cannot run those checks, so R1 stops rather than passing them
+- [ ] Set `R5_THRESHOLD_AMOUNT` to the compliance-approved value and supply `COUNTERPARTY_ALLOWLIST`; without an allow-list, R6 is an explicit analyst answer, not a ledger fact
+- [ ] Confirm the gateway receives a proof for the entry lookup; it requests `with_proof: true` directly. `--with-proofs` is optional and only affects ordinary client queries
+- [ ] Keep `GATEWAY_BIND` on loopback, or configure `GATEWAY_TLS_CERT`/`GATEWAY_TLS_KEY` for a non-loopback bind
+- [ ] Run `node --test gateway/server.test.mjs` after any gateway change
 
 **Alert channels (recommended for production):**
 - [ ] Create `catalog/alerts.json` with at least one webhook channel pointing to your on-call system (Slack, PagerDuty, Teams)
@@ -2377,6 +2415,9 @@ VectorLedger uses jemalloc on Linux and macOS (`tikv-jemallocator`) to prevent ~
 | `HSM daemon not reachable` | PyHSM is down | Start PyHSM; check socket/endpoint |
 | `Feature 'pgwire' is not available` | License tier too low | Remove `--pgwire` or upgrade license |
 | `Audit log cannot be opened` | Permissions or disk full | Check disk space; `chmod 700 data/audit/` |
+| `gateway: set VLEDGER_CA_CERT=...` | Gateway has no way to verify the ledger certificate | Set `VLEDGER_CA_CERT=<data-dir>/catalog/tls_cert.pem`, or `VLEDGER_TLS_INSECURE=1` for loopback-only throwaway tests |
+| `gateway: GATEWAY_BIND is not loopback` | Non-loopback HTTP would expose passwords | Set `GATEWAY_TLS_CERT` and `GATEWAY_TLS_KEY`, or bind to `127.0.0.1` |
+| `ledger_connected:false` in `/api/health` | Ledger is down or TLS trust is wrong | Start `vledger start`; check host/port, CA, and `VLEDGER_TLS_SERVERNAME` |
 
 ### Hash Chain Broken (`VERIFY_CHAIN()` Returns Non-OK)
 
@@ -2469,6 +2510,29 @@ SELECT * FROM ledger WHERE description = "Payment to Jeremy Tamura";  -- avoid
 
 Use single quotes for string values at all times. Double-quote string acceptance is a parser quirk, not a supported feature, and will break if the query is run against a standard PostgreSQL instance.
 
+### Ledger-derived columns for investigations
+
+`SELECT * FROM ledger` preserves the original column order and appends the following fields. They are derived from the ledger's append-only event indexes rather than mutable entry rows:
+
+| Column | Meaning |
+|---|---|
+| `effective_status` | Query-time lifecycle status (settlement event, then reversal index, then stored status) |
+| `reverses_entry_id` | UUID of the entry this reversal corrects, if any |
+| `reversed_by` | UUID of the reversal entry, if the entry has been reversed |
+| `approved_by` | Second principal recorded on the entry, if any |
+| `prev_hash` | Hash of the previous chain entry (zero hash for sequence 1) |
+
+`SELECT * FROM accounts` preserves the original columns and appends the account policy fields used by R9 and exposure checks:
+
+| Column | Meaning |
+|---|---|
+| `require_non_negative_balance` | Whether Asset/Expense balance may go negative |
+| `exposure_limit` | Aggregate debit limit per entry, in minor units (`NULL` = no limit) |
+| `require_four_eyes` | Whether entries touching the account require a second approver |
+| `legal_hold` | Whether the account blocks new entries and reversals |
+| `parent_id` | Parent account UUID for hierarchical charts, if any |
+| `created_at` | Account creation timestamp |
+
 ### Unsupported Features
 
 | Feature | Notes |
@@ -2558,9 +2622,82 @@ These numbers are measured with `group_commit` at default 2 ms flush interval. `
 
 Measure your actual RTO by timing a restore drill on a representative dataset. Do not rely on estimates — time it.
 
+The optional browser investigation gateway is stateless and is not part of the ledger's RPO/RTO. If it stops, ledger writes and existing clients are unaffected; restart it with the same configuration and verify `GET /api/health` reports `ledger_connected:true`. Do not treat a gateway restart as ledger recovery — always run `VERIFY_CHAIN()` after ledger recovery itself.
+
 ---
 
-## 24. Banking Connector Integration
+## 24. Browser Investigation Gateway
+
+`gateway/server.mjs` is a dependency-free Node 18+ process that serves `index.html` and a small read-only HTTP API. A browser cannot open the ledger's native TLS socket, so the gateway holds that connection on the user's behalf. It is the only supported way to make the investigation UI read a live ledger; opening `index.html` from disk is an offline rule lab only.
+
+### Install and start
+
+```bash
+# 1. Start the ledger.
+vledger start --data-dir ./vledger-data --bind 127.0.0.1:5433
+
+# 2. In a second terminal, create an analyst account
+#    (auditor can run VERIFY_* but cannot post).
+vledger user create --username analyst1 --role auditor
+
+# 3. Start the gateway, pinning the ledger certificate.
+VLEDGER_CA_CERT=./vledger-data/catalog/tls_cert.pem \
+R5_THRESHOLD_AMOUNT=5000000 \
+COUNTERPARTY_ALLOWLIST=/etc/vledger/counterparties.json \
+node gateway/server.mjs
+
+# 4. Open http://127.0.0.1:8088 and sign in with the ledger account.
+```
+
+`COUNTERPARTY_ALLOWLIST` is a JSON array of approved counterparty IDs (for example `["CP-119", "CP-044"]`). If it is omitted, the page asks the analyst to answer R6 manually because the ledger has no counterparty approval list.
+
+### Source-of-truth behaviour
+
+The UI applies rules R1–R11 to the gateway response, not to browser-entered values:
+
+| Rule input | Source |
+|---|---|
+| Entry ID, description, domain, amount, currency | `ledger` / `ledger_lines` |
+| Content/chain hash validity (R2) | `VERIFY_ENTRY(N)` plus matching row hashes |
+| Prior chain linkage (R3) | `VERIFY_CHAIN(N-1, N)` and `prev_hash`/`chain_hash` comparison when the predecessor is visible |
+| Merkle proof (R7) | Per-query entry proof (`with_proof: true`) compared with `MERKLE_ROOT(N, N)` |
+| Timestamp order (R8) | `posted_at` of the entry and predecessor |
+| Reversal state (R4) | `effective_status`, `reverses_entry_id`, `reversed_by` |
+| Four-eyes policy (R9) | `accounts.require_four_eyes` and `approved_by` |
+| Counterparty ID (R6) | Hash-protected entry metadata |
+| R5 threshold | Gateway policy: `R5_THRESHOLD_AMOUNT` (default 5,000,000 minor units) |
+| Counterparty approval (R6) | Gateway allow-list; analyst only when no allow-list is configured |
+| Draft narrative | Template text; not an AI output |
+
+Ledger-derived fields are locked in the browser, including empty values. Missing evidence causes **R1 STOP**; a definite hash/chain/proof failure causes the corresponding legal escalation. The four-eyes approval action is not exposed by the read-only gateway; use the ledger's four-eyes workflow and then reload the entry.
+
+### Configuration
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `VLEDGER_HOST` / `VLEDGER_PORT` | `127.0.0.1` / `5433` | Ledger native protocol |
+| `VLEDGER_CA_CERT` | none (required for loopback) | PEM used to verify the ledger certificate |
+| `VLEDGER_TLS_SERVERNAME` | `localhost` when a CA is pinned and the host is an IP | Certificate name to verify |
+| `VLEDGER_TLS_INSECURE=1` | off | Skip certificate checks; loopback ledger only |
+| `GATEWAY_BIND` | `127.0.0.1:8088` | HTTP listen address |
+| `GATEWAY_TLS_CERT` / `GATEWAY_TLS_KEY` | none | Required when `GATEWAY_BIND` is not loopback |
+| `R5_THRESHOLD_AMOUNT` | `5000000` | R5 threshold in minor units |
+| `COUNTERPARTY_ALLOWLIST` | none | JSON file containing an array of approved counterparty IDs |
+| `GATEWAY_INDEX_HTML` | `../index.html` | UI file to serve |
+| `VERIFY_CHAIN_TIMEOUT_MS` | `1800000` | Timeout for full chain or Merkle requests |
+| `MERKLE_MAX_RANGE` | `1000000` | Maximum `/api/merkle` range |
+
+### Operations
+
+- `GET /api/health` returns `ledger_connected` based on a background TLS probe that never authenticates and never sends SQL. Inspect `ledger_error` when it is false.
+- `GET /api/entries/:seq/investigation` issues one entry lookup with proof, `VERIFY_ENTRY`, a two-entry `VERIFY_CHAIN`, the previous entry, the entry's `ledger_lines`, an `IN (...)` lookup for at most 256 referenced accounts, and `MERKLE_ROOT(N, N)`. It does not scan the ledger.
+- Session cookies are `HttpOnly; SameSite=Strict` (and `Secure` over HTTPS); sessions expire after 15 minutes idle or 55 minutes total. Ledger tokens expire after 60 minutes.
+- Per-user ledger RBAC and the WORM audit log apply. Use `auditor` or a least-privilege account, not the bootstrap admin.
+- Run `node --test gateway/server.test.mjs` after changes; CI has a `Browser gateway` job.
+
+---
+
+## 25. Banking Connector Integration
 
 VectorLedger ships a vendor-agnostic banking connector framework comprising three crates. This section covers operating the `vledger ingest` subcommand in production.
 
@@ -2848,7 +2985,7 @@ Add these checks to your existing monitoring:
 
 ---
 
-## 25. Banking Demo — Jack Henry Banno Garden
+## 26. Banking Demo — Jack Henry Banno Garden
 
 Complete step-by-step demo script for showing VectorLedger to a bank using live Jack Henry data. Two paths are provided for each server step: **manual** (two terminal windows) and **systemd** (single binary, three unit files).
 
@@ -3029,7 +3166,7 @@ Expected response:
 {
   "ok": true,
   "service": "vledger-mcp",
-  "version": "1.9.5",
+  "version": "2.1.0",
   "tools": 15
 }
 ```

@@ -58,8 +58,14 @@ const VERIFY_CHAIN_TIMEOUT_MS = Number(env.VERIFY_CHAIN_TIMEOUT_MS || 30 * 60 * 
 // MERKLE_ROOT loads the whole range into server memory (about 0.7 GB per
 // million entries), so cap the range a browser user can request.
 const MERKLE_MAX_RANGE = Number(env.MERKLE_MAX_RANGE || 1_000_000);
+// Maximum distinct accounts one entry may reference before the gateway
+// declines to build a larger IN (...) policy lookup.
+const MAX_ENTRY_ACCOUNTS = 256;
 const MAX_LINE_BYTES = 5 * 1024 * 1024;
 const MAX_BODY_BYTES = 8 * 1024;
+// R5 is a business threshold, not a ledger invariant. It must be configured
+// per deployment; the default matches the investigation UI's documented rule.
+const R5_THRESHOLD_AMOUNT = Number(env.R5_THRESHOLD_AMOUNT || 5_000_000);
 
 function fail(msg) { console.error(`gateway: ${msg}`); process.exit(1); }
 
@@ -67,6 +73,7 @@ if (!Number.isInteger(LEDGER_PORT) || LEDGER_PORT < 1 || LEDGER_PORT > 65535) fa
 if (!Number.isInteger(BIND_PORT) || BIND_PORT < 1 || BIND_PORT > 65535) fail('invalid GATEWAY_BIND');
 if (!Number.isInteger(VERIFY_CHAIN_TIMEOUT_MS) || VERIFY_CHAIN_TIMEOUT_MS < 1000) fail('invalid VERIFY_CHAIN_TIMEOUT_MS');
 if (!Number.isInteger(MERKLE_MAX_RANGE) || MERKLE_MAX_RANGE < 1) fail('invalid MERKLE_MAX_RANGE');
+if (!Number.isSafeInteger(R5_THRESHOLD_AMOUNT) || R5_THRESHOLD_AMOUNT < 1) fail('invalid R5_THRESHOLD_AMOUNT');
 
 let caPem = null;
 if (env.VLEDGER_CA_CERT) {
@@ -193,103 +200,406 @@ const seqParam = s => (SEQ_RE.test(s) ? String(s) : null);
 
 // ── derived investigation facts ──────────────────────────────────────────────
 const isFail = r => /^INTEGRITY FAILURE/i.test(r.message);
+const ZERO_HASH_HEX = '0'.repeat(64);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const clean = value => {
+  if (value === null || value === undefined) return null;
+  const s = String(value);
+  return s === '' || s === 'NULL' ? null : s;
+};
+const text = value => clean(value);
 
-async function investigate(q, seq) {
+// Run the fixed, read-only queries that turn one ledger entry into the facts
+// consumed by the 11 investigation rules. Every ledger-derived value carries a
+// source and a human-readable detail string; a value that cannot be established
+// is null, which makes the UI stop instead of guessing.
+async function investigate(q, seq, allowed = allowlist) {
   const n = Number(seq);
-  const out = { sequence: n, notes: [], fields: {} };
+  const out = {
+    sequence: n,
+    notes: [],
+    fields: {},
+    accounts: [],
+    threshold: {
+      value: String(R5_THRESHOLD_AMOUNT),
+      source: 'gateway policy',
+      detail: 'R5 business threshold (minor units); configure with R5_THRESHOLD_AMOUNT',
+    },
+  };
 
   const entryRes = await q(`SELECT * FROM ledger WHERE sequence = ${seq}`, true);
   const entry = entryRes.rows[0];
-  if (!entry) return { found: false, sequence: n };
+  if (!entry) return { ...out, found: false };
+
+  const storedStatus = text(entry.status) || '';
+  const effectiveStatus = text(entry.effective_status) || storedStatus;
+  const contentHash = text(entry.content_hash);
+  const chainHash = text(entry.chain_hash);
+  const prevHash = text(entry.prev_hash);
+  const approvedBy = text(entry.approved_by);
+  const reversesId = text(entry.reverses_entry_id);
+  const reversedBy = text(entry.reversed_by);
+  const metadata = text(entry.metadata);
+
   out.found = true;
   out.entry = {
-    id: entry.id, status: entry.status, description: entry.description, domain: entry.domain,
-    effective_at: entry.effective_at, posted_at: entry.posted_at, external_ref: entry.external_ref,
-    content_hash: entry.content_hash, chain_hash: entry.chain_hash, metadata: entry.metadata,
+    id: text(entry.id),
+    status: effectiveStatus,
+    stored_status: storedStatus,
+    description: text(entry.description) || '',
+    domain: text(entry.domain) || '',
+    effective_at: text(entry.effective_at),
+    posted_at: text(entry.posted_at),
+    external_ref: text(entry.external_ref),
+    content_hash: contentHash,
+    chain_hash: chainHash,
+    prev_hash: prevHash,
+    reverses_entry_id: reversesId,
+    reversed_by: reversedBy,
+    approved_by: approvedBy,
+    metadata,
   };
 
-  // 1. content_hash / chain_hash recomputed by the ledger from the stored entry
+  // 1. content_hash / chain_hash recomputed by the ledger from the stored entry.
   const ve = await q(`SELECT VERIFY_ENTRY(${seq})`);
-  out.fields.hash_match = ve.rows[0]
-    ? { value: ve.rows[0].status === 'VALID' ? 'yes' : 'no', source: 'ledger', detail: ve.message }
-    : { value: null, source: 'ledger', detail: ve.message || 'no result' };
+  const veRow = ve.rows[0];
+  const entryRowMatches =
+    !!veRow &&
+    Number(veRow.sequence) === n &&
+    text(veRow.content_hash) === contentHash &&
+    text(veRow.chain_hash) === chainHash;
+  const hashMatches = !!veRow && veRow.status === 'VALID' && entryRowMatches;
+  out.fields.hash_match = {
+    value: veRow ? (hashMatches ? 'yes' : 'no') : null,
+    source: 'ledger',
+    detail: veRow
+      ? `${ve.message}; VERIFY_ENTRY status=${veRow.status}; response sequence/hash ${entryRowMatches ? 'match' : 'does not match'} the entry row`
+      : ve.message || 'VERIFY_ENTRY returned no row',
+  };
 
-  // 2. link to the previous entry
+  // 2. The previous entry must exist and the ledger must verify the exact
+  //    two-entry range that links it to this entry.
+  let previous = null;
+  if (n > 1) previous = (await q(`SELECT * FROM ledger WHERE sequence = ${n - 1}`)).rows[0] || null;
   if (n === 1) {
-    out.fields.prior_hash_match = { value: 'yes', source: 'ledger', detail: 'first entry; no predecessor' };
+    const firstOk = prevHash === ZERO_HASH_HEX;
+    out.fields.prior_hash_match = {
+      value: !prevHash ? null : firstOk ? 'yes' : 'no',
+      source: 'ledger',
+      detail: !prevHash
+        ? 'prev_hash is not exposed by this ledger; chain-link evidence is unavailable'
+        : firstOk
+          ? 'first entry; prev_hash is the 32-byte zero hash'
+          : `first entry has prev_hash ${prevHash}; expected ${ZERO_HASH_HEX}`,
+    };
   } else {
+    const previousChainHash = previous ? text(previous.chain_hash) : null;
     try {
       const vc = await q(`SELECT VERIFY_CHAIN(${n - 1}, ${n})`);
-      out.fields.prior_hash_match = { value: vc.rows[0] && vc.rows[0].status === 'OK' && !isFail(vc) ? 'yes' : 'no', source: 'ledger', detail: vc.message };
+      const row = vc.rows[0];
+      const count = row ? Number(row.entries_verified) : NaN;
+      const tip = row ? text(row.chain_tip) : null;
+      const integrityFailure = isFail(vc);
+      // VERIFY_CHAIN performs the ledger's own hash + prev_hash linkage check
+      // across the exact two-entry range. The direct comparison is an extra
+      // consistency check only when this user's domain scope can also see the
+      // predecessor row; a scoped-out predecessor is not evidence of tampering.
+      const directLinkOk = !previous || (!!prevHash && !!previousChainHash && prevHash === previousChainHash);
+      const ok =
+        !!row &&
+        row.status === 'OK' &&
+        !integrityFailure &&
+        count === 2 &&
+        !!tip &&
+        !!chainHash &&
+        tip === chainHash &&
+        directLinkOk;
+      out.fields.prior_hash_match = {
+        // The ledger reports a broken chain as an empty result set with an
+        // INTEGRITY FAILURE message. That is a definite failure, not missing
+        // evidence, so R3 must fire instead of R1 stopping.
+        value: integrityFailure ? 'no' : row ? (ok ? 'yes' : 'no') : null,
+        source: 'ledger',
+        detail: integrityFailure
+          ? vc.message
+          : row
+            ? `VERIFY_CHAIN(${n - 1}, ${n}) status=${row.status}, entries=${row.entries_verified}, tip=${tip}; previous chain_hash=${previousChainHash || 'not visible to this user'}; entry prev_hash=${prevHash}`
+            : vc.message || 'VERIFY_CHAIN returned no row',
+      };
     } catch (e) {
       if (e.kind === 'auth') throw e;
       out.fields.prior_hash_match = { value: null, source: 'ledger', detail: e.message };
     }
   }
 
-  // 3. Merkle proof as reported by the ledger. It is built and checked by the
-  //    server itself, so it shows internal consistency, not independent proof.
-  out.fields.merkle = entryRes.proof
-    ? { value: entryRes.proof.verified ? 'yes' : 'no', source: 'ledger (server-computed)', detail: `root ${entryRes.proof.root_hex}` }
-    : { value: null, source: 'ledger', detail: 'ledger returned no proof; start it with --with-proofs' };
+  // 3. Merkle proof and the ledger's MERKLE_ROOT(seq, seq) commitment for the
+  //    same entry. Both are computed by the ledger process: this is an
+  //    internal-consistency check, not independent proof.
+  let merkleRoot = null;
+  let merkleError = null;
+  try {
+    const mr = await q(`SELECT MERKLE_ROOT(${seq}, ${seq})`);
+    merkleRoot = mr.rows[0] ? text(mr.rows[0].merkle_root) : null;
+  } catch (e) {
+    if (e.kind === 'auth') throw e;
+    merkleError = e.message;
+  }
+  const proof = entryRes.proof;
+  if (!proof || !merkleRoot) {
+    out.fields.merkle = {
+      value: null,
+      source: 'ledger',
+      detail: merkleError ||
+        `proof=${proof ? 'present' : 'missing'}; MERKLE_ROOT(${seq}, ${seq})=${merkleRoot || 'unavailable'}`,
+    };
+  } else {
+    const proofRoot = text(proof.root_hex);
+    const ok = proof.verified === true && proofRoot === merkleRoot;
+    out.fields.merkle = {
+      value: ok ? 'yes' : 'no',
+      source: 'ledger (server-computed)',
+      detail: `proof.verified=${proof.verified}; proof root ${proofRoot}; MERKLE_ROOT(${seq}, ${seq}) ${merkleRoot}`,
+    };
+  }
 
-  // 4. timestamp order vs the previous entry
+  // 4. Timestamp order versus the previous entry.
   if (n === 1) {
     out.fields.timestamp = { value: 'yes', source: 'ledger', detail: 'first entry' };
+  } else if (!previous) {
+    out.fields.timestamp = {
+      value: null,
+      source: 'ledger',
+      detail: 'previous entry not available',
+    };
   } else {
-    const prev = (await q(`SELECT * FROM ledger WHERE sequence = ${n - 1}`)).rows[0];
-    const a = prev && Date.parse(prev.posted_at), b = Date.parse(entry.posted_at);
-    out.fields.timestamp = prev && !Number.isNaN(a) && !Number.isNaN(b)
-      ? { value: b >= a ? 'yes' : 'no', source: 'ledger', detail: `posted_at ${entry.posted_at} vs previous ${prev.posted_at}` }
-      : { value: null, source: 'ledger', detail: 'previous entry not available' };
+    const a = Date.parse(previous.posted_at);
+    const b = Date.parse(entry.posted_at);
+    out.fields.timestamp = previous && !Number.isNaN(a) && !Number.isNaN(b)
+      ? {
+          value: b >= a ? 'yes' : 'no',
+          source: 'ledger',
+          detail: `posted_at ${entry.posted_at} vs previous ${previous.posted_at}`,
+        }
+      : { value: null, source: 'ledger', detail: 'posted_at is not valid RFC3339' };
   }
 
-  // 5. amount (sum of debit lines, minor units) and currency
+  // 5. Journal lines and account policy. The ledger stores account policy in
+  //    the account records, so R9 (four-eyes) and exposure limits are ledger
+  //    facts rather than browser answers.
   const lines = (await q(`SELECT * FROM ledger_lines WHERE sequence = ${seq}`)).rows;
-  const debits = lines.filter(l => l.dr_cr === 'Debit');
-  const currencies = [...new Set(lines.map(l => l.currency))];
-  out.lines = lines.map(l => ({ account_id: l.account_id, dr_cr: l.dr_cr, amount: l.amount, currency: l.currency }));
-  if (currencies.length !== 1) {
-    out.fields.amount = { value: null, source: 'ledger', detail: `entry has ${currencies.length} currencies; amount not derived` };
-  } else {
-    let total = 0n;
-    for (const l of debits) total += BigInt(l.amount);
-    out.fields.amount = { value: total.toString(), source: 'ledger', detail: `sum of ${debits.length} debit line(s), minor units, ${currencies[0]}` };
-    out.currency = currencies[0];
+  const accountIds = [...new Set(lines.map(l => text(l.account_id)).filter(Boolean))];
+  const invalidIds = accountIds.filter(id => !UUID_RE.test(id));
+  const validIds = accountIds.filter(id => UUID_RE.test(id));
+  // A single entry is expected to touch a handful of accounts. Bound the IN
+  // list so a corrupt or adversarial row cannot make the gateway build an
+  // unbounded SQL statement; exceeding it leaves policy unknown and R1 stops.
+  const tooManyAccounts = validIds.length > MAX_ENTRY_ACCOUNTS;
+  if (invalidIds.length) {
+    out.notes.push(`ledger returned malformed account id(s): ${invalidIds.join(', ')}`);
   }
-  if (out.currency && out.currency !== 'USD') out.notes.push(`Currency is ${out.currency}; the rules page assumes USD and a USD threshold.`);
+  if (tooManyAccounts) {
+    out.notes.push(`entry references ${validIds.length} accounts; policy lookup capped at ${MAX_ENTRY_ACCOUNTS}`);
+  }
 
-  // 6. reversal / four-eyes from the entry status
-  const reversal = entry.status === 'Reversal' || entry.status === 'Reversed';
-  out.fields.reversal = { value: reversal ? 'yes' : 'no', source: 'ledger', detail: `status ${entry.status}` };
-  // The ledger is append-only: corrections can only be new entries. A silent edit
-  // would surface as a hash mismatch above instead.
-  out.fields.correction = { value: reversal ? 'new_entry' : '', source: 'ledger', detail: 'append-only ledger' };
-  out.fields.foureyes_required = {
-    value: entry.status === 'PendingApproval' ? 'yes' : 'no', source: 'ledger (partial)',
-    detail: 'derived from entry status only; the per-account require_four_eyes flag is not exposed over SQL',
+  let accountRows = [];
+  let accountsError = null;
+  if (validIds.length && !tooManyAccounts) {
+    const list = validIds.map(id => `'${id}'`).join(',');
+    try {
+      accountRows = (await q(`SELECT * FROM accounts WHERE id IN (${list})`)).rows;
+    } catch (e) {
+      if (e.kind === 'auth') throw e;
+      accountsError = e.message;
+    }
+  }
+  const accountsById = new Map(accountRows.map(a => [text(a.id), a]));
+  out.accounts = accountRows.map(a => ({
+    id: text(a.id),
+    code: text(a.code),
+    name: text(a.name),
+    status: text(a.status),
+    domain: text(a.domain),
+    currency: text(a.currency),
+    balance: text(a.balance),
+    require_non_negative_balance: text(a.require_non_negative_balance),
+    exposure_limit: text(a.exposure_limit),
+    require_four_eyes: text(a.require_four_eyes),
+    legal_hold: text(a.legal_hold),
+  }));
+
+  out.lines = lines.map(l => {
+    const accountId = text(l.account_id);
+    const a = accountId ? accountsById.get(accountId) : null;
+    return {
+      account_id: accountId,
+      account_code: a ? text(a.code) : null,
+      account_name: a ? text(a.name) : null,
+      dr_cr: text(l.dr_cr),
+      amount: text(l.amount),
+      currency: text(l.currency),
+      require_four_eyes: a ? text(a.require_four_eyes) : null,
+      exposure_limit: a ? text(a.exposure_limit) : null,
+    };
+  });
+
+  const currencies = new Set(out.lines.map(l => l.currency).filter(Boolean));
+  let debitTotal = 0n;
+  let creditTotal = 0n;
+  let amountValid = out.lines.length > 0;
+  for (const l of out.lines) {
+    if (!/^\d+$/.test(l.amount || '')) { amountValid = false; break; }
+    if (l.dr_cr === 'Debit') debitTotal += BigInt(l.amount);
+    else if (l.dr_cr === 'Credit') creditTotal += BigInt(l.amount);
+    else { amountValid = false; break; }
+  }
+  if (!amountValid || currencies.size !== 1 || debitTotal <= 0n) {
+    out.fields.amount = {
+      value: null,
+      source: 'ledger',
+      detail: `cannot derive a positive single-currency amount from ${out.lines.length} line(s) (${currencies.size} currencies)`,
+    };
+  } else {
+    out.fields.amount = {
+      value: debitTotal.toString(),
+      source: 'ledger',
+      detail: `sum of debit lines, minor units, ${[...currencies][0]}`,
+    };
+    out.currency = [...currencies][0];
+  }
+  if (amountValid && debitTotal !== creditTotal) {
+    out.notes.push(`Ledger entry is unbalanced: debits=${debitTotal} credits=${creditTotal}. This should be impossible under invariant #1; investigate immediately.`);
+  }
+  if (out.currency && out.currency !== 'USD') {
+    out.notes.push(`Currency is ${out.currency}; the R5 threshold is expressed in minor units and defaults to a USD amount.`);
+  }
+
+  // 6. Reversal / correction state comes from the ledger's append-only event
+  //    indexes, exposed as effective_status / reversed_by / reverses_entry_id.
+  const reversal = effectiveStatus === 'Reversal' || effectiveStatus === 'Reversed' || !!reversesId;
+  out.fields.reversal = {
+    value: reversal ? 'yes' : 'no',
+    source: 'ledger',
+    detail: `effective_status=${effectiveStatus}${reversedBy ? `; reversed_by=${reversedBy}` : ''}${reversesId ? `; reverses_entry_id=${reversesId}` : ''}`,
+  };
+  out.fields.correction = {
+    value: reversal ? 'new_entry' : '',
+    source: 'ledger',
+    detail: 'append-only ledger; corrections are new entries, never silent edits',
   };
 
-  // 7. identifiers
-  out.fields.txn_id = { value: entry.external_ref || entry.id, source: 'ledger', detail: entry.external_ref ? 'external_ref' : 'entry id' };
-  out.fields.domain = { value: entry.domain, source: 'ledger', detail: '' };
+  const policyKnown =
+    accountIds.length > 0 &&
+    invalidIds.length === 0 &&
+    !tooManyAccounts &&
+    !accountsError &&
+    validIds.every(id => accountsById.has(id));
+  const requiringAccounts = out.accounts.filter(a => a.require_four_eyes === 'true');
+  const pending = effectiveStatus === 'PendingApproval';
+  const needsApproval = policyKnown && ((requiringAccounts.length > 0 && !approvedBy) || pending);
+  out.approval = {
+    required_by_accounts: requiringAccounts.map(a => a.code || a.id),
+    approved_by: approvedBy,
+    pending: needsApproval,
+    policy_known: policyKnown,
+    status: effectiveStatus,
+  };
+  out.fields.foureyes_required = {
+    value: !policyKnown ? null : needsApproval ? 'yes' : 'no',
+    source: 'ledger',
+    detail: !policyKnown
+      ? `account four-eyes policy unavailable${accountsError ? `: ${accountsError}` : '; one or more line accounts were not found'}`
+      : pending
+        ? `effective_status=${effectiveStatus}; second approver required`
+        : requiringAccounts.length
+          ? `account(s) ${requiringAccounts.map(a => a.code || a.id).join(', ')} require four-eyes` +
+            (approvedBy ? `; already approved_by ${approvedBy}` : '; no approved_by recorded')
+          : 'no account on this entry requires four-eyes',
+  };
 
-  // 8. counterparty comes from entry metadata and an operator-supplied allow-list
+  // 7. Identifiers.
+  const txnId = text(entry.external_ref) || text(entry.id);
+  out.fields.txn_id = {
+    value: txnId,
+    source: 'ledger',
+    detail: text(entry.external_ref) ? 'external_ref' : 'entry id',
+  };
+  out.fields.domain = {
+    value: text(entry.domain),
+    source: 'ledger',
+    detail: '',
+  };
+
+  // 8. Counterparty id is ledger metadata (hash-protected). The approved list
+  //    is gateway policy, so if no allow-list is configured an analyst must
+  //    answer that one non-ledger question explicitly.
   let cp = null;
-  try {
-    const m = entry.metadata ? JSON.parse(entry.metadata) : null;
-    if (m && typeof m === 'object') cp = m.counterparty_id ?? m.counterparty ?? null;
-  } catch { /* metadata is free-form */ }
-  out.fields.counterparty = { value: typeof cp === 'string' ? cp : null, source: 'ledger metadata', detail: cp ? '' : 'no counterparty in metadata; enter it manually' };
-  if (typeof cp === 'string' && allowlist) {
-    out.fields.counterparty_approved = { value: allowlist.has(cp) ? 'yes' : 'no', source: 'gateway allow-list', detail: 'COUNTERPARTY_ALLOWLIST file' };
-  } else if (typeof cp !== 'string') {
-    // The ledger carries no counterparty for this entry, so rule R6 cannot be evaluated.
-    out.fields.counterparty_approved = { value: 'na', source: 'gateway', detail: 'entry has no counterparty in metadata; R6 is not evaluated' };
-  } else {
-    out.fields.counterparty_approved = { value: null, source: 'analyst', detail: 'counterparty present but no allow-list configured; answer manually' };
+  let metadataError = false;
+  if (metadata) {
+    try {
+      const m = JSON.parse(metadata);
+      if (m && typeof m === 'object') cp = m.counterparty_id ?? m.counterparty ?? null;
+    } catch {
+      metadataError = true;
+    }
   }
+  if (typeof cp !== 'string' || cp === '') cp = null;
+  out.fields.counterparty = {
+    value: cp,
+    source: 'ledger metadata',
+    detail: cp
+      ? 'counterparty_id in hash-protected entry metadata'
+      : metadataError
+        ? 'metadata is not valid JSON; counterparty cannot be read'
+        : 'no counterparty in metadata; R6 is not evaluated',
+  };
+  if (cp && allowed) {
+    out.fields.counterparty_approved = {
+      value: allowed.has(cp) ? 'yes' : 'no',
+      source: 'gateway allow-list',
+      detail: 'COUNTERPARTY_ALLOWLIST file',
+    };
+  } else if (cp && !allowed) {
+    out.fields.counterparty_approved = {
+      value: null,
+      source: 'analyst',
+      detail: 'counterparty present but no COUNTERPARTY_ALLOWLIST is configured; answer manually',
+    };
+  } else if (metadataError) {
+    out.fields.counterparty_approved = {
+      value: null,
+      source: 'analyst',
+      detail: 'metadata is not valid JSON; enter counterparty approval manually',
+    };
+  } else {
+    out.fields.counterparty_approved = {
+      value: 'na',
+      source: 'ledger metadata',
+      detail: 'entry has no counterparty; R6 is not evaluated',
+    };
+  }
+
   return out;
+}
+
+// ── ledger reachability probe (health endpoint) ───────────────────────────────
+// The probe never authenticates and never sends SQL. It runs on a timer, not
+// per HTTP request, so an unauthenticated caller cannot make the gateway open
+// unbounded TLS connections to the ledger (and cannot trip its rate limiter).
+const PROBE_INTERVAL_MS = 10_000;
+let probeCache = { at: 0, value: { connected: false, error: 'ledger has not been probed yet' } };
+async function probeLedger() {
+  let value;
+  try {
+    const c = await openLedger(5000);
+    // end() sends TLS close_notify, avoiding a truncated-handshake error on
+    // the ledger side. No authentication is attempted by this probe.
+    c.sock.end();
+    value = { connected: true };
+  } catch (e) {
+    value = { connected: false, error: e.message };
+  }
+  probeCache = { at: Date.now(), value };
+  return value;
 }
 
 // ── sessions ─────────────────────────────────────────────────────────────────
@@ -376,7 +686,20 @@ async function handle(req, res) {
   if (!p.startsWith('/api/')) return send(res, 404, { ok: false, error: 'not found' });
 
   if (req.method === 'GET' && p === '/api/health') {
-    return send(res, 200, { ok: true, service: 'vledger-gateway', ledger: `${LEDGER_HOST}:${LEDGER_PORT}`, counterparty_allowlist: !!allowlist });
+    // The UI uses this to learn whether a gateway and a *reachable* ledger are
+    // present. A process that cannot reach the ledger is not a data source.
+    // Cache the probe briefly so an unauthenticated caller cannot make the
+    // gateway open an unlimited number of TLS handshakes.
+    const reachability = probeCache.value;
+    return send(res, 200, {
+      ok: true,
+      service: 'vledger-gateway',
+      ledger: `${LEDGER_HOST}:${LEDGER_PORT}`,
+      ledger_connected: reachability.connected,
+      ...(reachability.error ? { ledger_error: reachability.error } : {}),
+      counterparty_allowlist: !!allowlist,
+      threshold: String(R5_THRESHOLD_AMOUNT),
+    });
   }
 
   if (req.method === 'POST' && p === '/api/login') {
@@ -447,11 +770,21 @@ async function handle(req, res) {
   }
 }
 
-const server = (httpsOpts ? https.createServer(httpsOpts, wrap) : http.createServer(wrap));
-function wrap(req, res) {
-  handle(req, res).catch(e => { console.error('gateway: unhandled', e.message); if (!res.headersSent) send(res, 500, { ok: false, error: 'internal error' }); });
+function start() {
+  const server = (httpsOpts ? https.createServer(httpsOpts, wrap) : http.createServer(wrap));
+  probeLedger();
+  setInterval(probeLedger, PROBE_INTERVAL_MS).unref();
+  function wrap(req, res) {
+    handle(req, res).catch(e => { console.error('gateway: unhandled', e.message); if (!res.headersSent) send(res, 500, { ok: false, error: 'internal error' }); });
+  }
+  server.on('error', e => fail(e.code === 'EADDRINUSE' ? `${BIND_HOST}:${BIND_PORT} is already in use; stop the other process or set GATEWAY_BIND` : e.message));
+  server.listen(BIND_PORT, BIND_HOST, () => {
+    console.log(`gateway: ${httpsOpts ? 'https' : 'http'}://${BIND_HOST}:${BIND_PORT}  ->  ledger ${LEDGER_HOST}:${LEDGER_PORT}`);
+  });
+  return server;
 }
-server.on('error', e => fail(e.code === 'EADDRINUSE' ? `${BIND_HOST}:${BIND_PORT} is already in use; stop the other process or set GATEWAY_BIND` : e.message));
-server.listen(BIND_PORT, BIND_HOST, () => {
-  console.log(`gateway: ${httpsOpts ? 'https' : 'http'}://${BIND_HOST}:${BIND_PORT}  ->  ledger ${LEDGER_HOST}:${LEDGER_PORT}`);
-});
+
+// Run the listener only when executed directly, not when imported by tests.
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) start();
+
+export { investigate, start };

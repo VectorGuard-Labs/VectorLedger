@@ -94,6 +94,24 @@ jobs:
           npm run build
           npm test
 
+  # ── Browser gateway (ledger-backed investigation UI) ───────────────────────
+  # The gateway test suite replaces the ledger TLS boundary with a fake query
+  # function, so no database or network access is required.
+  gateway:
+    name: Browser gateway
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Gateway investigation tests
+        run: node --test gateway/server.test.mjs
+
   # ── Known-defect quarantine ratchet ────────────────────────────────────────
   # Quarantined defect tests (`#[ignore = "DEFECT …"]`) are allowed only when
   # listed in .github/known-defects.txt.  The job fails if a new defect test is

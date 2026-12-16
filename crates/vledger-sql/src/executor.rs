@@ -152,6 +152,11 @@ impl<'a> ReadExecutor<'a> {
             "chain_hash".into(),
             "lines".into(),
             "metadata".into(),
+            "effective_status".into(),
+            "reverses_entry_id".into(),
+            "reversed_by".into(),
+            "approved_by".into(),
+            "prev_hash".into(),
         ];
 
         let explicit_limit = limit;
@@ -172,6 +177,7 @@ impl<'a> ReadExecutor<'a> {
                 None,
                 self.attach_proofs,
                 |root| self.ledger.sign_bytes(root),
+                self.ledger,
             );
         }
 
@@ -190,6 +196,7 @@ impl<'a> ReadExecutor<'a> {
                 None,
                 self.attach_proofs,
                 |root| self.ledger.sign_bytes(root),
+                self.ledger,
             );
         }
 
@@ -209,6 +216,7 @@ impl<'a> ReadExecutor<'a> {
                 if cap_applied { Some(limit) } else { None },
                 self.attach_proofs,
                 |root| self.ledger.sign_bytes(root),
+                self.ledger,
             );
         }
 
@@ -226,6 +234,7 @@ impl<'a> ReadExecutor<'a> {
                 if cap_applied { Some(limit) } else { None },
                 self.attach_proofs,
                 |root| self.ledger.sign_bytes(root),
+                self.ledger,
             );
         }
 
@@ -239,6 +248,7 @@ impl<'a> ReadExecutor<'a> {
                 None,
                 self.attach_proofs,
                 |root| self.ledger.sign_bytes(root),
+                self.ledger,
             );
         }
 
@@ -253,6 +263,7 @@ impl<'a> ReadExecutor<'a> {
                 None,
                 self.attach_proofs,
                 |root| self.ledger.sign_bytes(root),
+                self.ledger,
             );
         }
 
@@ -285,6 +296,7 @@ impl<'a> ReadExecutor<'a> {
                 None,
                 self.attach_proofs,
                 |root| self.ledger.sign_bytes(root),
+                self.ledger,
             );
         }
 
@@ -317,6 +329,7 @@ impl<'a> ReadExecutor<'a> {
                 None,
                 self.attach_proofs,
                 |root| self.ledger.sign_bytes(root),
+                self.ledger,
             );
         }
 
@@ -341,6 +354,7 @@ impl<'a> ReadExecutor<'a> {
                 None,
                 self.attach_proofs,
                 |root| self.ledger.sign_bytes(root),
+                self.ledger,
             );
         }
 
@@ -363,6 +377,7 @@ impl<'a> ReadExecutor<'a> {
             },
             self.attach_proofs,
             |root| self.ledger.sign_bytes(root),
+            self.ledger,
         )
     }
 
@@ -380,6 +395,7 @@ impl<'a> ReadExecutor<'a> {
         cap_limit: Option<usize>,
         attach_proofs: bool,
         sign_root: F,
+        ledger: &LedgerStore,
     ) -> Result<QueryResult, SqlError>
     where
         F: FnOnce(&[u8; 32]) -> Option<([u8; 64], [u8; 32])>,
@@ -418,6 +434,20 @@ impl<'a> ReadExecutor<'a> {
                     Value::Hash(hex::encode(entry.chain_hash)),
                     Value::Text(lines_str),
                     Value::Text(entry.metadata.clone().unwrap_or_default()),
+                    Value::Text(format!("{:?}", ledger.status_of_entry(entry))),
+                    entry.reverses_entry_id.map_or_else(
+                        || Value::Text(String::new()),
+                        |id| Value::Uuid(id.to_string()),
+                    ),
+                    ledger.reversed_by(&entry.id).map_or_else(
+                        || Value::Text(String::new()),
+                        |id| Value::Uuid(id.to_string()),
+                    ),
+                    entry
+                        .approved_by
+                        .clone()
+                        .map_or_else(|| Value::Text(String::new()), Value::Text),
+                    Value::Hash(hex::encode(entry.prev_hash)),
                 ],
             ));
             leaf_data.push(entry.content_hash.to_vec());
@@ -745,6 +775,12 @@ impl<'a> ReadExecutor<'a> {
             "status".into(),
             "domain".into(),
             "balance".into(),
+            "require_non_negative_balance".into(),
+            "exposure_limit".into(),
+            "require_four_eyes".into(),
+            "legal_hold".into(),
+            "parent_id".into(),
+            "created_at".into(),
         ];
 
         // Collect first so we don't hold the iterator while calling balance().
@@ -794,6 +830,14 @@ impl<'a> ReadExecutor<'a> {
                         Value::Text(format!("{:?}", a.status)),
                         Value::Text(a.domain.clone()),
                         Value::BigInt(bal),
+                        Value::Bool(a.require_non_negative_balance),
+                        a.exposure_limit
+                            .map_or(Value::Null, |limit| Value::BigInt(i128::from(limit))),
+                        Value::Bool(a.require_four_eyes),
+                        Value::Bool(a.legal_hold),
+                        a.parent_id
+                            .map_or(Value::Null, |parent| Value::Uuid(parent.to_string())),
+                        Value::Timestamp(a.created_at.to_rfc3339()),
                     ],
                 )
             })

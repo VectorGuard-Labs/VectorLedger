@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>VectorLedger — Transaction Investigation (Demo)</title>
+<title>VectorLedger — Transaction Investigation (Ledger Source of Truth)</title>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel="stylesheet" />
 <style>
   :root {
@@ -167,15 +167,15 @@
 </head>
 <body>
 
-<!-- DEMO BANNER -->
+<!-- CONNECTION / SOURCE-OF-TRUTH BANNER -->
 <div class="demo-banner" id="demo-banner" role="note">
-  <strong>DEMO — not connected to a VectorLedger server.</strong> This page runs entirely in your browser on synthetic data. It does <strong>not</strong> read your ledger and does <strong>not</strong> verify any hash, chain or Merkle proof: the Yes/No answers are typed in by the user. Nothing here is audit evidence.
-  To verify a real ledger, run <span class="mono">SELECT VERIFY_CHAIN()</span>, <span class="mono">SELECT VERIFY_ENTRY(seq)</span> or <span class="mono">SELECT MERKLE_ROOT(from, to)</span> (CLI, DBeaver or psql over pgwire), and <span class="mono">vledger compliance-report</span> for compliance evidence.
+  <strong>LEDGER SOURCE OF TRUTH.</strong> When served by <span class="mono">gateway/server.mjs</span>, this page fetches the entry, its journal lines and account policy from a running VectorLedger server and applies the 11 rules to those ledger facts. Hash, chain-link, Merkle, timestamp order, amount, reversal and four-eyes answers are locked to the ledger response; missing evidence stops the investigation rather than guessing.
+  Offline examples and self-tests remain available as a rule lab and are <strong>not</strong> ledger evidence. The $50,000 R5 threshold is gateway policy (set <span class="mono">R5_THRESHOLD_AMOUNT</span>), the counterparty allow-list is gateway policy, and the draft narrative is a template.
 </div>
 
 <!-- TOP BAR -->
 <div class="topbar">
-  <span class="topbar-title">VectorLedger &nbsp;<span class="version-badge">v2.0.0</span></span>
+  <span class="topbar-title">VectorLedger &nbsp;<span class="version-badge">v2.1.0</span></span>
   <nav class="topbar-nav">
     <button class="active" onclick="showView('overview')">Overview</button>
     <button onclick="showView('app')">Transaction Investigation</button>
@@ -243,7 +243,7 @@
       <strong>Compliance:</strong> SOC 2 Type II (8 controls) · PCI-DSS v4 (9 controls). &nbsp;|&nbsp;
       <strong>Four-eyes:</strong> dual-control approval queue for high-value entries. &nbsp;|&nbsp;
       <strong>rules.py:</strong> 11 rules · 15 tests · traced. Decides every case. &nbsp;|&nbsp;
-      <strong>Data:</strong> Synthetic only · Demo; no AI step and no ledger connection.
+      <strong>Data:</strong> Ledger-backed investigations via the gateway · offline rule lab for scenarios and self-tests.
     </p>
     <div style="margin-top:12px;">
       <button class="btn btn-primary" onclick="showView('app');document.querySelectorAll('.topbar-nav button')[1].classList.add('active');document.querySelectorAll('.topbar-nav button')[0].classList.remove('active');">Open the tool</button>
@@ -314,7 +314,7 @@
     <!-- LEFT: INPUT -->
     <div class="card">
       <h2>Transaction Investigation</h2>
-      <p style="font-size:0.8rem;color:var(--text-muted);margin-bottom:12px;"><strong>Demo.</strong> The Yes/No answers below are self-reported by whoever fills in the form; this page does not look up the entry or check any hash or proof. It only applies the rules to what you type. Verify real entries with <span class="mono">VERIFY_ENTRY(seq)</span> and <span class="mono">MERKLE_ROOT(seq)</span>.</p>
+      <p style="font-size:0.8rem;color:var(--text-muted);margin-bottom:12px;"><strong>Ledger-backed.</strong> Sign in below and enter an entry sequence. The gateway queries the ledger for the entry, its lines, account policy, <span class="mono">VERIFY_ENTRY</span>, <span class="mono">VERIFY_CHAIN</span> and the Merkle commitment. The rules then run on that response; ledger-derived fields are locked and cannot be edited. The offline examples below only exercise the rule engine.</p>
 
       <div id="live-panel" class="live-panel" style="display:none;">
         <div id="live-login">
@@ -333,6 +333,7 @@
             <input id="live_seq" type="text" inputmode="numeric" placeholder="Entry sequence, e.g. 5" />
             <button class="btn btn-primary" onclick="liveFetch()">Fetch &amp; investigate</button>
             <button class="btn btn-secondary" onclick="liveVerifyChain()">Verify full chain</button>
+            <button class="btn btn-secondary" onclick="liveFetch()">Reload ledger facts</button>
           </div>
           <div class="live-msg" id="live-msg"></div>
         </div>
@@ -970,7 +971,7 @@ fn get(id: Uuid) -&gt; Option&lt;ApprovalRecord&gt;</pre>
     <table>
       <thead><tr><th class="mono">ID</th><th>Rule (IF … THEN …)</th><th>Output</th><th>VectorLedger invariant</th></tr></thead>
       <tbody>
-        <tr><td class="mono">R1</td><td>IF any required field is missing OR amount is not a positive whole number THEN stop</td><td><span class="badge badge-escalate">STOP — escalate to compliance manager</span></td><td>Invariant #3</td></tr>
+        <tr><td class="mono">R1</td><td>IF any required field (including four-eyes policy) is missing OR amount is not a positive whole number THEN stop</td><td><span class="badge badge-escalate">STOP — escalate to compliance manager</span></td><td>Invariant #3</td></tr>
         <tr><td class="mono">R2</td><td>IF BLAKE3 content_hash does not match ledger record THEN flag HASH_MISMATCH</td><td><span class="badge badge-escalate">ESCALATE TO LEGAL</span></td><td>Invariant #14 (hash chain)</td></tr>
         <tr><td class="mono">R3</td><td>IF prior chain_hash does not link to preceding entry THEN flag CHAIN_BREAK</td><td><span class="badge badge-escalate">ESCALATE TO LEGAL</span></td><td>Invariant #14 (hash chain)</td></tr>
         <tr><td class="mono">R4</td><td>IF reversal = yes AND correction_method = silent_edit THEN flag IMPROPER_REVERSAL</td><td><span class="badge badge-escalate">ESCALATE TO LEGAL</span></td><td>the append-only correction model (Invariants #11–#12) (no silent edits)</td></tr>
@@ -1056,14 +1057,14 @@ fn get(id: Uuid) -&gt; Option&lt;ApprovalRecord&gt;</pre>
       <tbody>
         <tr><td>R5 threshold ($50,000) is ASSUMED — confirm real exposure limit before wave 1</td><td>Compliance manager sets confirmed threshold; all other rules are independent of it</td></tr>
         <tr><td>Adoption risk — analysts may route around the tool if it adds a step</td><td>Wave 1 champion (compliance manager) models use; productivity is rewarded, not extracted; override always available</td></tr>
-        <tr><td>VectorLedger data access requires IT security sign-off (synthetic data only in prototype)</td><td>Compliance involved early; security review scoped to audit/read-only access; no PII or card data in prototype</td></tr>
+        <tr><td>VectorLedger data access requires IT security sign-off</td><td>Compliance involved early; the gateway is read-only, uses per-user ledger credentials, and can be bound to loopback or served only over TLS</td></tr>
       </tbody>
     </table>
 
     <hr class="divider" />
     <h2>The Ask</h2>
-    <p style="font-size:0.85rem;">Sponsor: Compliance Manager &nbsp;·&nbsp; Wave 1: 3 compliance analysts &nbsp;·&nbsp; Data access: VectorLedger transaction ledger (synthetic/approved data only, read-only) &nbsp;·&nbsp; IT/Security sign-off required &nbsp;·&nbsp; Budget: ~$15,000 build + $3,600/year run (ASSUMED) &nbsp;·&nbsp; Timeline: 90-day pilot</p>
-    <p style="font-size:0.75rem;color:var(--text-muted);margin-top:8px;">RULES v1.0 · 11 RULES · 15 TESTS · SYNTHETIC DATA · DEMO · NOT CONNECTED TO A LEDGER · VectorLedger v2.0.0 · VectorGuard Labs</p>
+    <p style="font-size:0.85rem;">Sponsor: Compliance Manager &nbsp;·&nbsp; Wave 1: 3 compliance analysts &nbsp;·&nbsp; Data access: VectorLedger transaction ledger (read-only through the gateway) &nbsp;·&nbsp; IT/Security sign-off required &nbsp;·&nbsp; Budget: ~$15,000 build + $3,600/year run (ASSUMED) &nbsp;·&nbsp; Timeline: 90-day pilot</p>
+    <p style="font-size:0.75rem;color:var(--text-muted);margin-top:8px;">RULES v1.0 · 11 RULES · 15 TESTS · LEDGER-BACKED INVESTIGATIONS · OFFLINE RULE LAB FOR SCENARIOS · VectorLedger v2.1.0 · VectorGuard Labs</p>
   </div>
 </div>
 
@@ -1174,10 +1175,20 @@ function validateSequence(raw) {
   return { valid: true, value: Number(raw) };
 }
 
-const THRESHOLD_AMOUNT = 5000000; // minor units (cents) = $50,000.00 — ASSUMED; confirm with compliance manager
+const DEFAULT_THRESHOLD_AMOUNT = 5000000; // minor units (cents) = $50,000.00
 const fmtUSD = m => '$' + (Number(m) / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-function runRules(inputs) {
+// Live investigations use the gateway's configured R5 threshold. Offline
+// scenarios and self-tests always use the documented default.
+function currentThreshold() {
+  if (LIVE.fromLedger && LIVE.last && LIVE.last.threshold) {
+    const n = Number(LIVE.last.threshold.value);
+    if (Number.isSafeInteger(n) && n > 0) return n;
+  }
+  return DEFAULT_THRESHOLD_AMOUNT;
+}
+
+function runRules(inputs, threshold = currentThreshold()) {
   // inputs: { txn_id, sequence_raw, amount_raw, counterparty_id, counterparty_approved,
   //           hash_match, prior_hash_match, merkle, timestamp_valid, reversal,
   //           correction_method, foureyes_required }
@@ -1189,7 +1200,7 @@ function runRules(inputs) {
   const seqResult = validateSequence(inputs.sequence_raw);
   const missing = !inputs.txn_id || !inputs.counterparty_approved || (inputs.counterparty_approved !== 'na' && !inputs.counterparty_id) ||
                   !inputs.hash_match || !inputs.prior_hash_match || !inputs.merkle ||
-                  !inputs.timestamp_valid;
+                  !inputs.timestamp_valid || !inputs.foureyes_required;
   if (missing || !amtResult.valid || !seqResult.valid) {
     fired.push('R1');
     const reason = !amtResult.valid ? amtResult.reason :
@@ -1209,7 +1220,7 @@ function runRules(inputs) {
   // R4 — Improper reversal — silent edit (append-only correction model; Invariants #11–#12)
   if (inputs.reversal === 'yes' && inputs.correction_method === 'silent_edit') { fired.push('R4'); flags.push('IMPROPER_REVERSAL'); }
   // R5 — Amount threshold (VectorLedger related Invariant #8)
-  if (amount > THRESHOLD_AMOUNT) { fired.push('R5'); flags.push('SECOND_SIGN_OFF_REQUIRED'); }
+  if (amount > threshold) { fired.push('R5'); flags.push('SECOND_SIGN_OFF_REQUIRED'); }
   // R6 — Unapproved counterparty
   if (inputs.counterparty_approved === 'no') { fired.push('R6'); flags.push('UNAPPROVED_COUNTERPARTY'); }
   // R7 — Merkle proof failed (Merkle commitment; not a numbered invariant)
@@ -1252,7 +1263,7 @@ function runRules(inputs) {
     R2: `R2 fired: BLAKE3 content_hash does not match ledger (VectorLedger Invariant #14) → HASH_MISMATCH`,
     R3: `R3 fired: prior chain_hash breaks chain linkage (VectorLedger Invariant #14) → CHAIN_BREAK`,
     R4: `R4 fired: reversal recorded as silent edit (violates the append-only correction model; Invariants #11–#12) → IMPROPER_REVERSAL`,
-    R5: `R5 fired: amount ${fmtUSD(amount)} (${amount.toLocaleString()} minor units) > ${fmtUSD(THRESHOLD_AMOUNT)} threshold → SECOND SIGN-OFF REQUIRED`,
+    R5: `R5 fired: amount ${fmtUSD(amount)} (${amount.toLocaleString()} minor units) > ${fmtUSD(threshold)} threshold → SECOND SIGN-OFF REQUIRED`,
     R6: `R6 fired: counterparty ${inputs.counterparty_id || ''} not on approved list → UNAPPROVED_COUNTERPARTY`,
     R7: `R7 fired: Merkle proof verification failed (Merkle commitment; not a numbered invariant) → MERKLE_FAIL`,
     R8: `R8 fired: timestamp is earlier than prior ledger entry (Invariant #13) → TIMESTAMP_ANOMALY`,
@@ -1267,26 +1278,26 @@ function runRules(inputs) {
 }
 
 // ── DRAFT GENERATOR ───────────────────────────────────────
-function generateDraft(res, inputs) {
+function generateDraft(res, inputs, threshold) {
   if (res.severity !== 'clear') return null;
   const domain = inputs.domain ? ` [${inputs.domain}]` : '';
   const seqStr = res.seq ? ` (seq #${res.seq})` : '';
   const drafts = [
-    `Transaction ${inputs.txn_id}${seqStr}${domain} cleared. BLAKE3 hash integrity confirmed. ${inputs.counterparty_approved === 'na' ? 'No counterparty recorded (R6 not evaluated).' : 'Counterparty ' + inputs.counterparty_id + ' is on the allow-list.'} Amount ${fmtUSD(res.amount)} within ${fmtUSD(THRESHOLD_AMOUNT)} threshold. No anomalies detected. Route: proceed to compliance manager sign-off.`,
+    `Transaction ${inputs.txn_id}${seqStr}${domain} cleared. BLAKE3 hash integrity confirmed. ${inputs.counterparty_approved === 'na' ? 'No counterparty recorded (R6 not evaluated).' : 'Counterparty ' + inputs.counterparty_id + ' is on the allow-list.'} Amount ${fmtUSD(res.amount)} within ${fmtUSD(threshold)} threshold. No anomalies detected. Route: proceed to compliance manager sign-off.`,
     `${inputs.txn_id}${seqStr} verified. VectorLedger chain intact, Merkle proof valid, ${fmtUSD(res.amount)} not above the escalation threshold. ${inputs.counterparty_approved === 'na' ? 'No counterparty recorded (R6 not evaluated).' : 'Counterparty ' + inputs.counterparty_id + ' is allow-listed.'} Cleared for audit submission.`,
     `All VectorLedger integrity checks passed for ${inputs.txn_id}${seqStr}. BLAKE3 hash match, unbroken chain_hash linkage, valid Merkle proof, ${inputs.counterparty_approved === 'na' ? 'no counterparty recorded (R6 not evaluated)' : 'allow-listed counterparty'}. Amount ${fmtUSD(res.amount)} within threshold. Proceed to compliance manager sign-off.`,
   ];
   return drafts[Math.floor(Math.random() * drafts.length)];
 }
 
-function checkDraft(draft, typedValues) {
+function checkDraft(draft, typedValues, threshold) {
   const checks = [];
   // D1: starts with the transaction ID or key identifying words
   checks.push({ id:'D1', label:'Starts with result route (Transaction/verified/passed)', pass: /^(Transaction|All |TXN-\S+|\S+\s+verified)/i.test(draft) });
   // D2: numbers in draft are from field values or the threshold
   const dollars = n => String(Math.floor(Number(n) / 100));
-  const allowedNums = new Set([dollars(typedValues.amount), dollars(THRESHOLD_AMOUNT),
-    String(typedValues.amount), String(THRESHOLD_AMOUNT),
+  const allowedNums = new Set([dollars(typedValues.amount), dollars(threshold),
+    String(typedValues.amount), String(threshold),
     ...((typedValues.txn_id || '').match(/\d+/g) || []),
     ...((typedValues.counterparty_id || '').match(/\d+/g) || []),
     ...((typedValues.seq != null ? String(typedValues.seq) : '').match(/\d+/g) || [])]);
@@ -1302,8 +1313,8 @@ function checkDraft(draft, typedValues) {
 }
 
 // ── RUN INVESTIGATION ─────────────────────────────────────
-function runInvestigation() {
-  const inputs = {
+function formInputs() {
+  return {
     txn_id: document.getElementById('f_txn_id').value.trim(),
     sequence_raw: document.getElementById('f_sequence').value.trim(),
     amount_raw: document.getElementById('f_amount').value.trim(),
@@ -1318,15 +1329,53 @@ function runInvestigation() {
     foureyes_required: document.getElementById('f_foureyes_required').value,
     domain: document.getElementById('f_domain').value.trim(),
   };
+}
 
-  const res = runRules(inputs);
-  const draft = res.severity === 'clear' ? generateDraft(res, inputs) : null;
-  const draftChecks = draft ? checkDraft(draft, { amount: res.amount, txn_id: inputs.txn_id, counterparty_id: inputs.counterparty_id, seq: res.seq }) : null;
+// In live mode the gateway response — not the editable form — is the source of
+// truth. Ledger fields are copied verbatim; only explicitly non-ledger fields
+// (the analyst allow-list answer, when no allow-list exists) may remain manual.
+function ledgerInputs(d) {
+  const f = d.fields || {};
+  const val = key => {
+    const field = f[key];
+    if (!field) return '';
+    if (field.source === 'analyst') {
+      // The only values the gateway deliberately leaves to the analyst are
+      // policy answers that do not exist in the ledger (e.g. an allow-list
+      // when COUNTERPARTY_ALLOWLIST is not configured).
+      const el = document.getElementById(LIVE_FIELDS[key]);
+      return el ? el.value : '';
+    }
+    return field.value !== null && field.value !== undefined ? field.value : '';
+  };
+  return {
+    txn_id: val('txn_id'),
+    sequence_raw: String(d.sequence),
+    amount_raw: val('amount'),
+    counterparty_id: val('counterparty'),
+    counterparty_approved: val('counterparty_approved'),
+    hash_match: val('hash_match'),
+    prior_hash_match: val('prior_hash_match'),
+    merkle: val('merkle'),
+    timestamp_valid: val('timestamp'),
+    reversal: val('reversal'),
+    correction_method: val('correction'),
+    foureyes_required: val('foureyes_required'),
+    domain: val('domain'),
+  };
+}
+
+function runInvestigation() {
+  const inputs = LIVE.fromLedger && LIVE.last ? ledgerInputs(LIVE.last) : formInputs();
+  const threshold = LIVE.fromLedger && LIVE.last ? currentThreshold() : DEFAULT_THRESHOLD_AMOUNT;
+  const res = runRules(inputs, threshold);
+  const draft = res.severity === 'clear' ? generateDraft(res, inputs, threshold) : null;
+  const draftChecks = draft ? checkDraft(draft, { amount: res.amount, txn_id: inputs.txn_id, counterparty_id: inputs.counterparty_id, seq: res.seq }, threshold) : null;
 
   // Run strip: 6 steps
   const r1Fired = res.fired.includes('R1');
   const stripSteps = [
-    LIVE.fromLedger ? { badge:'Ledger', cls:'badge-rules', name:'Ledger lookup via gateway', status: 'Pass', statusCls: 'rs-pass' } : { badge:'AI', cls:'badge-ai', name:'AI reads entry record (not implemented in demo)', status: 'Manual entry', statusCls: 'rs-skip' },
+    LIVE.fromLedger ? { badge:'Ledger', cls:'badge-rules', name:'Ledger facts via gateway', status: 'Pass', statusCls: 'rs-pass' } : { badge:'Rules', cls:'badge-rules', name:'Offline rule lab (synthetic scenario)', status: 'Manual entry', statusCls: 'rs-skip' },
     { badge:'Rules', cls:'badge-rules', name:'Validate fields (R1)', status: r1Fired ? 'Fail — STOP' : 'Pass', statusCls: r1Fired ? 'rs-fail' : 'rs-pass' },
     { badge:'Rules', cls:'badge-rules', name:'Hash & chain (R2, R3)', status: (res.fired.includes('R2')||res.fired.includes('R3')) ? 'Fail' : r1Fired ? 'Skipped' : 'Pass', statusCls: (res.fired.includes('R2')||res.fired.includes('R3')) ? 'rs-fail' : r1Fired ? 'rs-skip' : 'rs-pass' },
     { badge:'Rules', cls:'badge-rules', name:'Threshold & counterparty (R5, R6)', status: (res.fired.includes('R5')||res.fired.includes('R6')) ? 'Fail' : r1Fired ? 'Skipped' : 'Pass', statusCls: (res.fired.includes('R5')||res.fired.includes('R6')) ? 'rs-fail' : r1Fired ? 'rs-skip' : 'rs-pass' },
@@ -1361,11 +1410,11 @@ function runInvestigation() {
   html += `<div class="rule-trace">`;
   const allRules = ['R1','R2','R3','R4','R5','R6','R7','R8','R9','R10','R11'];
   const ruleLabels = {
-    R1: 'Missing/invalid field → STOP (Invariant #3)',
+    R1: 'Missing/invalid field (including four-eyes policy) → STOP (Invariant #3)',
     R2: 'BLAKE3 content_hash mismatch → HASH_MISMATCH (Invariant #14)',
     R3: 'Prior chain_hash linkage broken → CHAIN_BREAK (Invariant #14)',
     R4: 'Reversal as silent_edit → IMPROPER_REVERSAL (append-only correction model; Invariants #11–#12)',
-    R5: `Amount > ${fmtUSD(THRESHOLD_AMOUNT)} → SECOND SIGN-OFF (related Invariant #8)`,
+    R5: `Amount > ${fmtUSD(threshold)} → SECOND SIGN-OFF (related Invariant #8)`,
     R6: 'Counterparty not approved → UNAPPROVED_COUNTERPARTY',
     R7: 'Merkle proof failed → MERKLE_FAIL (Merkle commitment; not a numbered invariant)',
     R8: 'Timestamp earlier than prior entry → TIMESTAMP_ANOMALY (Invariant #13)',
@@ -1384,7 +1433,7 @@ function runInvestigation() {
 
   // Draft
   if (draft) {
-    html += `<h3 style="margin-top:16px;margin-bottom:6px;">Audit Explanation Draft <span class="badge badge-ai">Template draft · no AI in this demo</span></h3>`;
+    html += `<h3 style="margin-top:16px;margin-bottom:6px;">Audit Explanation Draft <span class="badge badge-ai">Template draft · no AI</span></h3>`;
     html += `<div class="draft-block">${esc(draft)}`;
     html += `<div class="draft-checks">Checked by your rules:&nbsp;&nbsp;`;
     draftChecks.forEach(c => {
@@ -1396,29 +1445,33 @@ function runInvestigation() {
 
   // Four-eyes panel
   if (res.severity === 'foureyes') {
-    const approvalId = 'DEMO-' + Math.random().toString(36).substring(2,10).toUpperCase();
+    const ledgerMode = LIVE.fromLedger && LIVE.last;
+    const approval = ledgerMode && LIVE.last.approval ? LIVE.last.approval : null;
+    const accounts = approval && approval.required_by_accounts && approval.required_by_accounts.length
+      ? approval.required_by_accounts.join(', ') : 'ledger account policy';
+    const approvedBy = approval ? approval.approved_by : null;
+    const status = approval ? approval.status : 'PendingApproval';
     html += `<div class="foureyes-panel">
       <span class="badge badge-human">Four-eyes</span>
       <strong style="margin-left:8px;">Four-Eyes Approval Required — VectorLedger Invariant #10</strong>
       <table style="margin-top:10px;font-size:0.8rem;">
-        <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Approval ID</td><td class="mono">${approvalId}</td></tr>
-        <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Status</td><td><span class="badge badge-review">Pending</span></td></tr>
-        <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Queue file</td><td><span class="mono">vledger-data/foureyes/pending.jsonl</span> is where a real queue lives. This demo writes nothing.</td></tr>
-        <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Self-approval</td><td>Prevented — FourEyesError::SelfApproval if approver_id == submitter_id</td></tr>
-        <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Idempotency</td><td>approve() checks approved.jsonl first; crash-safe atomic rename (pending.jsonl.tmp → pending.jsonl)</td></tr>
+        <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Ledger evidence</td><td>${ledgerMode ? 'Accounts requiring approval: ' + esc(accounts) + ' · status ' + esc(status) + (approvedBy ? ' · approved_by ' + esc(approvedBy) : ' · no approved_by recorded') : 'Offline scenario; no ledger state'}</td></tr>
+        <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Rule</td><td>Second sign-off is required before this entry can be treated as approved. Self-approval is prevented by FourEyesError::SelfApproval when approver_id == submitter_id.</td></tr>
+        <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Queue</td><td><span class="mono">vledger-data/foureyes/pending.jsonl</span> — the gateway is read-only; use the ledger's four-eyes workflow to approve or reject. This page does not write to the queue.</td></tr>
+        <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Audit</td><td>FourEyesSubmitted → FourEyesApproved/Rejected events are written to the WORM log by the four-eyes queue.</td></tr>
       </table>
-      <div class="btn-row" style="margin-top:8px;">
-        <button class="btn btn-primary" onclick="this.textContent='Approved (simulated)';this.disabled=true;">Approve (simulated)</button>
-        <button class="btn btn-secondary" onclick="this.textContent='Rejected (simulated)';this.disabled=true;">Reject (simulated)</button>
-      </div>
-      <p style="font-size:0.78rem;color:var(--text-muted);margin-top:8px;">The entry_payload_hex (bincode-encoded JournalEntry) is stored in pending.jsonl so the queue can post it after approval without a live LedgerStore reference. Audit events FourEyesSubmitted → FourEyesApproved/Rejected are written to the WORM log.</p>
+      ${ledgerMode ? '' : `<div class="btn-row" style="margin-top:8px;">
+        <button class="btn btn-primary" onclick="this.textContent='Approved (offline demo only)';this.disabled=true;">Approve (offline demo)</button>
+        <button class="btn btn-secondary" onclick="this.textContent='Rejected (offline demo only)';this.disabled=true;">Reject (offline demo)</button>
+      </div>`}
+      <p style="font-size:0.78rem;color:var(--text-muted);margin-top:8px;">Approval is a ledger operation. After a second principal decides, reload ledger facts to refresh this panel.</p>
     </div>`;
   }
 
   // Human checkpoint
   const now = new Date();
   const ts = now.toUTCString();
-  const analystId = LIVE.fromLedger ? esc(LIVE.user) : 'DEMO (no user session)';
+  const analystId = LIVE.fromLedger ? esc(LIVE.user) : 'Offline rule lab (no ledger session)';
   const findingSummary = res.severity === 'clear'
     ? `All VectorLedger integrity checks passed. Transaction ${esc(inputs.txn_id)} cleared for audit submission.`
     : `Flags detected: ${res.flags.join(', ')}. Transaction ${esc(inputs.txn_id)} requires compliance manager review.`;
@@ -1439,11 +1492,11 @@ function runInvestigation() {
         'Draft ready for compliance manager sign-off; no output leaves without approval'
       }</td></tr>
     </table>
-    <p style="font-size:0.78rem;color:var(--text-muted);margin-top:8px;">No output leaves the system without sign-off. <strong>Open issue: R5 threshold (${fmtUSD(THRESHOLD_AMOUNT)}) is ASSUMED — confirm real exposure limit with compliance manager before wave 1.</strong></p>
+    <p style="font-size:0.78rem;color:var(--text-muted);margin-top:8px;">No output leaves the system without sign-off.${LIVE.fromLedger ? ' R5 threshold source: ' + esc(LIVE.last.threshold.source) + ' · ' + esc(LIVE.last.threshold.detail) + ' (' + fmtUSD(threshold) + ').' : ''}</p>
   </div>`;
 
   html += liveEvidenceHtml();
-  html += `<p style="font-family:var(--mono);font-size:0.72rem;color:var(--text-muted);margin-top:12px;">RULES v1.0 · 11 RULES · ${LIVE.fromLedger ? 'LIVE LEDGER DATA · threshold, allow-list and four-eyes routing are demo rules' : 'SYNTHETIC DATA · DEMO · NOT CONNECTED TO A LEDGER'} · VectorLedger v2.0.0</p>`;
+  html += `<p style="font-family:var(--mono);font-size:0.72rem;color:var(--text-muted);margin-top:12px;">RULES v1.0 · 11 RULES · ${LIVE.fromLedger ? 'LEDGER SOURCE OF TRUTH · R5 threshold and counterparty allow-list are gateway policy · draft text is a template' : 'OFFLINE RULE LAB · SYNTHETIC SCENARIO · NOT LEDGER EVIDENCE'} · VectorLedger v2.1.0</p>`;
 
   document.getElementById('output-empty').style.display = 'none';
   document.getElementById('output-content').style.display = 'block';
@@ -1486,7 +1539,7 @@ function runSelfTest() {
   lines.push('SELF-TEST — 15 cases (T1–T12, M1–M3) · JavaScript rules engine');
   lines.push('');
   TEST_CASES.forEach(tc => {
-    const res = runRules(scenarioToInputs(tc.inputs));
+    const res = runRules(scenarioToInputs(tc.inputs), DEFAULT_THRESHOLD_AMOUNT);
     const severityMatch = res.severity === tc.expectedSeverity;
     const firedMatch = tc.expectedFired.every(r => res.fired.includes(r));
     const ok = severityMatch && firedMatch;
@@ -1502,7 +1555,7 @@ function runSelfTest() {
 function runReadoutSelfTest() {
   let passed = 0;
   TEST_CASES.forEach(tc => {
-    const res = runRules(scenarioToInputs(tc.inputs));
+    const res = runRules(scenarioToInputs(tc.inputs), DEFAULT_THRESHOLD_AMOUNT);
     if (res.severity === tc.expectedSeverity && tc.expectedFired.every(r => res.fired.includes(r))) passed++;
   });
   const total = TEST_CASES.length;
@@ -1517,7 +1570,7 @@ function runStressTest() {
   lines.push('');
   TEST_CASES.forEach(tc => {
     const results = [];
-    for (let i = 0; i < RUNS; i++) results.push(runRules(scenarioToInputs(tc.inputs)).severity);
+    for (let i = 0; i < RUNS; i++) results.push(runRules(scenarioToInputs(tc.inputs), DEFAULT_THRESHOLD_AMOUNT).severity);
     const unique = [...new Set(results)];
     const consistent = unique.length === 1;
     if (!consistent) disagreements++;
@@ -1637,7 +1690,8 @@ def run_rules(txn_id, amount_raw, counterparty_id, counterparty_approved,
     seq, seq_err = validate_sequence(sequence_raw)
     required_fields = all([txn_id, counterparty_approved,
                            (counterparty_approved == "na" or counterparty_id),
-                           hash_match, prior_hash_match, merkle_valid, timestamp_valid])
+                           hash_match, prior_hash_match, merkle_valid, timestamp_valid,
+                           foureyes_required])
     if not required_fields or amt_err or seq_err:
         reason = amt_err or seq_err or "One or more required fields are missing"
         return {"result": "STOP", "severity": "stop",
@@ -1850,7 +1904,7 @@ def determinism_check(inputs, runs=25):
     const scenario = SCENARIOS[tc.id];
     let actual = '—'; let match = '—';
     if (scenario) {
-      const res = runRules(scenarioToInputs(scenario));
+      const res = runRules(scenarioToInputs(scenario), DEFAULT_THRESHOLD_AMOUNT);
       actual = res.severity;
       const ok = res.severity === tc.expSev && tc.expFired.every(r => res.fired.includes(r));
       match = ok ? '<span class="badge badge-approve">&#10003; Match</span>' : '<span class="badge badge-escalate">&#10007; Diff</span>';
@@ -1889,15 +1943,19 @@ async function api(method, path, body) {
 
 function setBanner() {
   const b = document.getElementById('demo-banner');
-  if (LIVE.user && LIVE.fromLedger) {
+  if (LIVE.fromLedger && LIVE.last) {
     b.classList.add('live');
-    b.innerHTML = '<strong>LIVE ledger data</strong> via the gateway, signed in as <strong>' + esc(LIVE.user) + '</strong> (' + esc(LIVE.role) + '). ' +
-      'Hash, chain-link, Merkle (computed by the ledger itself), timestamp order, amount and status come from the ledger. ' +
-      'The $50,000 threshold, counterparty allow-list, four-eyes routing and the draft wording are demo rules or templates, and the Approve/Reject buttons are simulated. ' +
-      'This is not a substitute for <span class="mono">vledger compliance-report</span> or an auditor\'s review.';
+    const extra = LIVE.user ? ' Signed in as <strong>' + esc(LIVE.user) + '</strong> (' + esc(LIVE.role) + ').' : '';
+    b.innerHTML = '<strong>LEDGER SOURCE OF TRUTH</strong> · entry sequence ' + esc(LIVE.last.sequence) +
+      ' read from <span class="mono">' + esc(LIVE.target || 'ledger') + '</span> through the gateway.' + extra +
+      ' Hash, chain-link, Merkle (computed by the ledger), timestamp order, amount, reversal and account four-eyes policy are locked to the ledger response; missing evidence returns STOP rather than a guess. ' +
+      'The R5 threshold and counterparty allow-list are gateway policy; the narrative is a template. This is not a substitute for <span class="mono">vledger compliance-report</span> or an auditor\'s review.';
   } else {
     b.classList.remove('live');
-    b.innerHTML = DEMO_BANNER_HTML + (LIVE.user ? ' <strong>You are signed in, but the form currently holds sample or manual data.</strong>' : '');
+    const note = LIVE.user
+      ? ' <strong>Signed in, but the panel below is showing offline scenario data. Fetch a ledger entry to make the ledger the source of truth.</strong>'
+      : ' <strong>No ledger entry loaded; offline scenarios below are not ledger evidence.</strong>';
+    b.innerHTML = DEMO_BANNER_HTML + note;
   }
 }
 
@@ -1920,14 +1978,17 @@ function applyLiveField(key, f) {
   const id = LIVE_FIELDS[key]; const el = document.getElementById(id);
   const hasValue = f.value !== null && f.value !== undefined;
   el.value = hasValue ? f.value : '';
-  const fromLedger = hasValue && f.value !== '' && /^(ledger|gateway)/.test(f.source);
-  el.disabled = fromLedger;                       // ledger-derived answers cannot be overridden by hand
+  const fromLedger = /^(ledger|gateway)/.test(f.source);
+  // In live mode every ledger field is locked, including a missing value:
+  // "not available" must stay missing so R1 stops, rather than letting someone
+  // type a yes/no that the ledger did not establish.
+  el.disabled = fromLedger;
   el.title = f.source + (f.detail ? ': ' + f.detail : '');
   const lab = document.querySelector('label[for="' + id + '"]');
   if (lab) {
     let t = lab.querySelector('.src-tag');
     if (!t) { t = document.createElement('span'); t.className = 'src-tag'; lab.appendChild(t); }
-    t.textContent = hasValue && f.value !== '' ? f.source : 'enter manually';
+    t.textContent = fromLedger ? f.source : 'enter manually';
     t.className = 'src-tag ' + (fromLedger ? 'src-ledger' : 'src-manual');
   }
 }
@@ -1935,12 +1996,22 @@ function applyLiveField(key, f) {
 function liveEvidenceHtml() {
   const d = LIVE.last; if (!d) return '';
   const rows = Object.entries(d.fields).map(([k, f]) =>
-    '<tr><td class="mono">' + esc(k) + '</td><td class="mono">' + esc(f.value === null ? '—' : f.value) + '</td><td>' + esc(f.source) + '</td><td style="color:var(--text-muted)">' + esc(f.detail) + '</td></tr>').join('');
+    '<tr><td class="mono">' + esc(k) + '</td><td class="mono">' + esc(f.value === null || f.value === '' ? '—' : f.value) + '</td><td>' + esc(f.source) + '</td><td style="color:var(--text-muted)">' + esc(f.detail) + '</td></tr>').join('');
   const e = d.entry;
-  return '<div class="human-panel" style="margin-top:12px;"><strong>Ledger evidence</strong> <span class="badge badge-rules">live</span>' +
+  const accountRows = (d.accounts || []).map(a =>
+    '<tr><td class="mono">' + esc(a.code || a.id) + '</td><td>' + esc(a.name || '') + '</td><td>' + esc(a.status || '') + '</td>' +
+    '<td>' + esc(a.require_four_eyes) + '</td><td>' + esc(a.exposure_limit === null ? 'none' : a.exposure_limit) + '</td>' +
+    '<td>' + esc(a.legal_hold) + '</td><td class="mono">' + esc(a.balance) + ' ' + esc(a.currency || '') + '</td></tr>').join('');
+  const lineRows = (d.lines || []).map(l =>
+    '<tr><td class="mono">' + esc(l.account_code || l.account_id) + '</td><td>' + esc(l.dr_cr) + '</td>' +
+    '<td class="mono">' + esc(l.amount) + ' ' + esc(l.currency) + '</td><td>' + esc(l.require_four_eyes === null ? 'unknown' : l.require_four_eyes) + '</td>' +
+    '<td>' + esc(l.exposure_limit === null ? 'none' : l.exposure_limit) + '</td></tr>').join('');
+  return '<div class="human-panel" style="margin-top:12px;"><strong>Ledger evidence</strong> <span class="badge badge-rules">source of truth</span>' +
     '<table style="margin-top:8px;font-size:0.76rem;"><thead><tr><th>Field</th><th>Value</th><th>Source</th><th>Detail</th></tr></thead><tbody>' + rows + '</tbody></table>' +
-    '<p class="mono" style="font-size:0.72rem;margin-top:8px;word-break:break-all;">seq ' + esc(d.sequence) + ' · status ' + esc(e.status) + '<br/>content_hash ' + esc(e.content_hash) + '<br/>chain_hash ' + esc(e.chain_hash) + '</p>' +
+    '<p class="mono" style="font-size:0.72rem;margin-top:8px;word-break:break-all;">seq ' + esc(d.sequence) + ' · status ' + esc(e.status) + '<br/>content_hash ' + esc(e.content_hash) + '<br/>chain_hash ' + esc(e.chain_hash) + '<br/>prev_hash ' + esc(e.prev_hash) + '</p>' +
     (e.description ? '<p style="font-size:0.78rem;margin-top:6px;"><strong>Description:</strong> ' + esc(e.description) + '</p>' : '') +
+    (accountRows ? '<h3 style="margin-top:12px;margin-bottom:6px;">Account policy from the ledger</h3><table style="font-size:0.76rem;"><thead><tr><th>Account</th><th>Name</th><th>Status</th><th>require_four_eyes</th><th>exposure_limit</th><th>legal_hold</th><th>Balance</th></tr></thead><tbody>' + accountRows + '</tbody></table>' : '') +
+    (lineRows ? '<h3 style="margin-top:12px;margin-bottom:6px;">Journal lines from the ledger</h3><table style="font-size:0.76rem;"><thead><tr><th>Account</th><th>Dr/Cr</th><th>Amount</th><th>require_four_eyes</th><th>exposure_limit</th></tr></thead><tbody>' + lineRows + '</tbody></table>' : '') +
     (d.notes || []).map(n => '<p style="font-size:0.78rem;color:var(--rule-escalate);margin-top:6px;">' + esc(n) + '</p>').join('') +
     '<p style="font-size:0.74rem;color:var(--text-muted);margin-top:6px;">The Merkle result is built and checked by the ledger process itself, so it shows internal consistency, not independent proof. Use <span class="mono">vledger audit-package</span> for offline verification.</p></div>';
 }
@@ -1984,9 +2055,11 @@ async function liveFetch() {
   liveMsg('live-msg', 'Loaded entry ' + seq + '.');
   clearLiveLocks();
   LIVE.fromLedger = true; LIVE.last = r;
-  document.getElementById('f_sequence').value = seq; document.getElementById('f_sequence').disabled = true;
+  document.getElementById('f_sequence').value = seq;
+  document.getElementById('f_sequence').disabled = true;
   Object.entries(LIVE_FIELDS).forEach(([k, id]) => { if (r.fields[k]) applyLiveField(k, r.fields[k]); });
   document.getElementById('correction_method_group').style.display = r.fields.reversal.value === 'yes' ? 'block' : 'none';
+  if (r.notes && r.notes.length) liveMsg('live-msg', 'Loaded entry ' + seq + '. ' + r.notes.join(' '), true);
   setBanner(); runInvestigation();
 }
 
@@ -2001,12 +2074,21 @@ async function liveVerifyChain() {
 }
 
 async function initLive() {
-  if (!/^https?:$/.test(location.protocol)) return;       // opened as a file: demo mode only
+  if (!/^https?:$/.test(location.protocol)) return;       // opened as a file: offline rule lab only
   const h = await api('GET', '/api/health');
   if (!h.ok || h.service !== 'vledger-gateway') return;
   LIVE.available = true;
+  LIVE.target = h.ledger;
   document.getElementById('live-panel').style.display = 'block';
   document.getElementById('live-target').textContent = h.ledger;
+  const healthMsg = document.getElementById('live-login-msg');
+  if (!h.ledger_connected) {
+    healthMsg.textContent = 'Gateway is running but cannot reach the ledger at ' + h.ledger + ': ' + (h.ledger_error || 'connection failed') + '. Start vledger start and refresh.';
+    healthMsg.style.color = 'var(--rule-escalate)';
+  } else {
+    healthMsg.textContent = 'Ledger reachable. Sign in with a ledger account that can run VERIFY_ENTRY / VERIFY_CHAIN (auditor or above).';
+    healthMsg.style.color = 'var(--text-muted)';
+  }
   const me = await api('GET', '/api/me');
   if (me.ok) { LIVE.user = me.username; LIVE.role = me.role; }
   showLiveSession();

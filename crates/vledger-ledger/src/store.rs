@@ -1494,6 +1494,21 @@ impl LedgerStore {
         Ok(reversal_id)
     }
 
+    /// Derive the query-time lifecycle status of an entry in O(1).
+    ///
+    /// Settlement transitions take precedence, followed by the append-only
+    /// reversal index.  The stored entry row is never mutated, so callers that
+    /// already hold the entry should use this instead of scanning by UUID.
+    pub fn status_of_entry(&self, entry: &JournalEntry) -> crate::entry::EntryStatus {
+        if let Some(&status) = self.settlement_event_index.get(&entry.id) {
+            return status;
+        }
+        if self.reversal_event_index.contains_key(&entry.id) {
+            return crate::entry::EntryStatus::Reversed;
+        }
+        entry.status
+    }
+
     /// Returns `true` if `entry_id` has been reversed.
     ///
     /// Status is derived from the immutable `reversal_event_index` — the

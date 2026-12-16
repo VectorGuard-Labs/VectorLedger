@@ -97,6 +97,8 @@ We use [CVSS v3.1](https://www.first.org/cvss/v3.1/specification-document) for s
 - The compliance engine and audit log
 - The secrets manager backends
 - The banking connector framework (`vledger-banking-core`, `vledger-banno-connector`, `vledger-ingest` library, and the `vledger ingest` subcommand)
+- The browser investigation gateway (`gateway/server.mjs`, `gateway/server.test.mjs`) and the ledger-backed `index.html` UI
+- The ledger-derived SQL projections used by the gateway (`ledger.effective_status`, `ledger.reverses_entry_id`, `ledger.reversed_by`, `ledger.approved_by`, `ledger.prev_hash`, and the account policy columns)
 
 **Out of scope:**
 - Third-party libraries (report to their maintainers and the [Rust Advisory Database](https://rustsec.org))
@@ -527,6 +529,19 @@ Every received WAL record is BLAKE3-verified before being applied on the replica
 
 The MCP server **does not implement TLS**. It must be bound to `127.0.0.1` (the default) or placed behind a TLS-terminating reverse proxy when accessed over a network. All MCP tool calls go through the same RBAC enforcement as direct SQL — the MCP server does not bypass any access control.
 
+### Browser Investigation Gateway (Port 8088)
+
+`gateway/server.mjs` is a separate, optional Node 18+ process for the browser investigation UI. It holds the TLS 1.3 connection to the ledger and exposes only a fixed set of read-only HTTP endpoints plus `index.html`. It does not listen on the ledger's data directory and performs no writes.
+
+- **Per-user identity:** the browser signs in with a ledger username/password. The gateway exchanges those credentials for a ledger session token, stores the token only in an in-memory session map, and sends the token on every ledger request. Passwords are never persisted. Ledger RBAC and the WORM audit log therefore apply to the actual analyst, not a shared gateway account.
+- **Fixed statement surface:** the gateway interpolates only validated integers (sequences) and UUIDs from ledger rows into a fixed set of statements: entry/line/account lookups, `VERIFY_ENTRY`, a two-entry `VERIFY_CHAIN`, and `MERKLE_ROOT`. It never accepts arbitrary SQL from the browser. Account lookups are capped at 256 distinct IDs per entry; malformed or excess IDs leave policy unknown and make the UI stop.
+- **CSRF and session controls:** login/logout require `X-Requested-With: vl-ui` plus a same-origin `Origin` header. The session cookie is `HttpOnly; SameSite=Strict` and `Secure` over HTTPS. Sessions expire after 15 minutes idle or 55 minutes total (ledger tokens live 60 minutes). Five failed logins per client address in five minutes returns HTTP 429, in addition to the ledger's own lockout.
+- **TLS for the ledger connection:** `VLEDGER_CA_CERT` pins the ledger certificate. `VLEDGER_TLS_INSECURE=1` is accepted only for a loopback ledger and logs a warning. Non-loopback ledger connections always verify certificates.
+- **TLS for the browser connection:** the gateway refuses to bind a non-loopback address without `GATEWAY_TLS_CERT` and `GATEWAY_TLS_KEY`, so passwords and session cookies cannot travel in clear text.
+- **Health endpoint:** `GET /api/health` reports cached TLS reachability. The probe runs on a background timer, never authenticates, never sends SQL, and cannot be used to make the gateway open connections on demand.
+- **Output handling:** ledger descriptions, metadata, hashes, and account text are HTML-escaped before insertion into the page.
+- **No write path:** the gateway has no approval, posting, or queue-writing endpoint. Four-eyes decisions remain in the ledger's four-eyes workflow; the UI only reports the state read from `accounts.require_four_eyes` and `approved_by`.
+
 ### Per-IP Rate Limiting
 
 Token bucket rate limiter on the server: burst = 10 requests, refill rate = 2 requests/second per IP. Prevents brute-force and denial-of-service from a single source.
@@ -548,6 +563,8 @@ RBAC is enforced on the resolved **logical query plan** — not the raw SQL text
 
 The `readonly` role cannot call `post_entry`, `execute_correction`, `MERKLE_ROOT()`, or `VERIFY_CHAIN()` via any path including MCP tools.
 
+The browser gateway reuses these same plan-level checks. Its investigation endpoint calls `VERIFY_ENTRY`, `VERIFY_CHAIN`, and `MERKLE_ROOT`, so an `auditor`, `operator`, or `admin` account is required for a complete investigation. A `readonly` account can read entries and lines but receives authorization errors for the verification functions; the UI leaves the affected evidence empty and R1 stops rather than treating the missing check as a pass. The gateway never downgrades to a shared privileged account.
+
 ---
 
 ## 17. Threat Model
@@ -560,8 +577,9 @@ VectorLedger is designed to be **tamper-detectable even by internal privileged a
 - **Log scrubbing**: the audit log is O_APPEND-only with its own independent hash chain. Deletions or modifications break the chain immediately.
 - **Transaction forgery**: WAL commits are Ed25519-signed; forgery requires the private signing key.
 - **Duplicate entries**: idempotency key enforcement prevents double-posting at two independent layers: the application-layer `idempotency_key_exists()` check inside `post_entry()` (runs atomically under the exclusive write lock), and the database-layer `UNIQUE(idempotency_key)` constraint on the `entries` table (v1.5.7+). The database constraint fires even if the application-layer check is bypassed, and even if the process holding the lock dies before the write completes — the constraint is durable in the SQLite file itself. In addition, `BEFORE UPDATE` and `BEFORE DELETE` triggers (v1.8.0+) ensure that no SQL path — application code or direct database access — can mutate or remove an existing entry row.
+- **Browser-side substitution of ledger evidence**: when served by the gateway, investigation answers are derived from the ledger response and the corresponding form fields are locked. A missing value stays missing so R1 stops; the gateway does not turn a failed or unavailable verification call into a synthetic `yes`.
 - **Unauthorized high-value writes**: four-eyes workflow prevents single-actor posting to protected accounts.
-- **SQL injection**: all three client SDKs validate account identifiers via allowlist before interpolation; RBAC enforced on logical plan, not raw SQL; MCP layer uses ISO-8601 timestamp validation (`validate_iso8601_timestamp`) and LIKE-pattern escaping (`escape_like`) for all user-supplied filter values; FTS5 query inputs have operator characters stripped before phrase-quoting (v1.5.5+).
+- **SQL injection**: all three client SDKs validate account identifiers via allowlist before interpolation; RBAC enforced on logical plan, not raw SQL; MCP layer uses ISO-8601 timestamp validation (`validate_iso8601_timestamp`) and LIKE-pattern escaping (`escape_like`) for all user-supplied filter values; FTS5 query inputs have operator characters stripped before phrase-quoting (v1.5.5+). The browser gateway never accepts browser SQL and builds its fixed statements from validated sequences, UUIDs, and account IDs.
 - **Backup data exposure**: backups are always AES-256-GCM encrypted using a per-archive key derived from the master key via HKDF-SHA256. The plaintext backup path was structurally removed in v1.5.7 — only `create_backup_encrypted()` is callable.
 - **Backup symlink traversal**: backup walker and restore extractor both canonicalize every path and reject entries that resolve outside `data_dir` / `target_dir` (v1.5.7+).
 
@@ -599,15 +617,15 @@ Every release is:
 **Verify a release:**
 ```bash
 # Verify checksum
-sha256sum -c vledger-v2.0.0-checksums.txt
+sha256sum -c vledger-v2.1.0-checksums.txt
 
 # Verify cosign signature
 cosign verify-blob \
-  --certificate vledger-v2.0.0-checksums.txt.sig.pem \
-  --signature   vledger-v2.0.0-checksums.txt.sig \
-  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v2.0.0" \
+  --certificate vledger-v2.1.0-checksums.txt.sig.pem \
+  --signature   vledger-v2.1.0-checksums.txt.sig \
+  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v2.1.0" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  vledger-v2.0.0-checksums.txt
+  vledger-v2.1.0-checksums.txt
 ```
 
 ---
@@ -916,6 +934,18 @@ The inline Merkle root at three display sites was truncated to 32 hex characters
 
 ---
 
+### Browser investigation UI reads a real ledger (v2.1.0)
+
+**Previous behaviour:** when `index.html` was served by the gateway, the browser's rule inputs were populated from a mix of ledger lookups and manual form fields. The page could display ledger text while still treating user-entered hash, chain, Merkle, timestamp, amount, reversal, and four-eyes answers as if they were authoritative. It also had no access to the ledger's account-level `require_four_eyes` policy and relied on entry status alone.
+
+**Change:** the gateway now derives every rule input from fixed read-only ledger queries and returns per-field provenance. It queries the entry (with proof), its lines, the referenced accounts, `VERIFY_ENTRY`, `VERIFY_CHAIN(N-1, N)`, and `MERKLE_ROOT(N, N)`. The SQL projections were extended with `effective_status`, `reverses_entry_id`, `reversed_by`, `approved_by`, `prev_hash`, and the account policy fields (`require_four_eyes`, `exposure_limit`, `legal_hold`, `require_non_negative_balance`, `parent_id`, `created_at`). `LedgerStore::status_of_entry()` derives lifecycle status from the append-only settlement and reversal indexes.
+
+**Security effect:** the browser cannot silently replace a ledger answer with a manual one. Definite failures (hash mismatch, broken chain, proof mismatch) produce R2/R3/R7 findings; unknown evidence produces R1 STOP. Four-eyes routing is based on the account's own policy, not a status-only proxy. The gateway remains read-only; it never approves or rejects a pending entry.
+
+**Residual boundary:** the R5 threshold and counterparty allow-list are operator policy, not ledger facts. The gateway reports the configured threshold and allow-list result explicitly. A Merkle proof returned by the ledger is an internal-consistency check; use `vledger audit-package` / `verify-audit-package` for independent offline verification.
+
+---
+
 ## 20. Known Limitations
 
 The following are **by design** and are **not** security vulnerabilities:
@@ -927,6 +957,14 @@ The following are **by design** and are **not** security vulnerabilities:
 - **The `file` key source** stores the master key on disk in hex. Documented as development-only; the server emits a loud warning at every startup.
 
 - **The MCP server does not implement TLS.** Bind to `127.0.0.1` (the default) or use a TLS-terminating reverse proxy for any non-loopback access.
+
+- **The browser gateway is a separate optional process.** It is not embedded in `vledger` and must be deployed and monitored separately. It stores no ledger data at rest; sessions live only in memory and disappear on restart.
+
+- **The gateway is read-only by design.** It cannot submit, approve, or reject four-eyes entries. Operators must use the ledger's own four-eyes workflow and reload the entry in the UI.
+
+- **R5 threshold and counterparty approval are policy, not ledger state.** The ledger does not store a global dollar threshold or a counterparty allow-list. The gateway labels its configured threshold and allow-list result, and leaves R6 to the analyst only when no allow-list is configured. It does not present these policy inputs as ledger facts.
+
+- **Ledger-computed Merkle results are not independent proof.** The gateway compares the entry proof with `MERKLE_ROOT(seq, seq)` from the same ledger process. This detects internal inconsistency but does not replace an offline `audit-package` verified against a trusted public key.
 
 - **The Agent Query counter** (`mcp_queries.json`) is a commercial metering mechanism, not a security boundary. A user with write access to the data directory can reset it.
 

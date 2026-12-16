@@ -206,6 +206,16 @@ see `docs/observability.md`) should have alerts:
 
 ---
 
+## Browser Investigation Gateway
+
+The optional browser investigation gateway (`gateway/server.mjs`) is stateless and holds no ledger data. It is not part of the ledger's RPO or RTO.
+
+- If the gateway is down, ledger writes and SDK/pgwire clients are unaffected. Restart it with `node gateway/server.mjs` (or its systemd unit) and confirm `GET /api/health` reports `ledger_connected:true`.
+- A gateway restart does not repair the ledger. After any ledger recovery, run `vledger verify` and `SELECT VERIFY_CHAIN()` before allowing investigations to resume.
+- Gateway configuration needed to reproduce investigation policy context is `R5_THRESHOLD_AMOUNT`, `COUNTERPARTY_ALLOWLIST`, and the ledger TLS trust settings. Keep those with the deployment's operational records; they are not stored in the data directory or backups.
+
+---
+
 ## Contact
 
 For production incidents, contact the on-call team via:

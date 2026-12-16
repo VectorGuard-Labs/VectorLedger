@@ -31,6 +31,40 @@ sudo systemctl enable --now vledger-license-sync.timer
 The data directory must already exist and be writable by `vledger`. Initialize
 it with `vledger init` before starting the units.
 
+## Optional browser investigation gateway
+
+The browser UI is not required for ledger operation. To run it, install the
+repository's `gateway/` directory and `index.html` under `/opt/vledger`, then
+create a `vledger-gateway.service` unit that runs:
+
+```bash
+/usr/bin/node /opt/vledger/gateway/server.mjs
+```
+
+Recommended environment for that unit:
+
+```ini
+Environment=VLEDGER_HOST=127.0.0.1
+Environment=VLEDGER_PORT=5433
+Environment=VLEDGER_CA_CERT=/opt/vledger/data/catalog/tls_cert.pem
+Environment=GATEWAY_BIND=127.0.0.1:8088
+Environment=R5_THRESHOLD_AMOUNT=5000000
+# Optional: JSON array of approved counterparty IDs.
+Environment=COUNTERPARTY_ALLOWLIST=/etc/vledger/counterparties.json
+```
+
+The gateway requests a proof for each entry lookup (`with_proof: true`), so the
+server-wide `--with-proofs` flag is optional; R7 is evaluated from that proof.
+The gateway is stateless, so restarting it does not affect the ledger. Keep port 8088 on loopback unless `GATEWAY_TLS_CERT` and
+`GATEWAY_TLS_KEY` are configured. The unit should run as an unprivileged user
+with read access to the certificate and no write access to the data directory.
+
+```bash
+sudo systemctl enable --now vledger-gateway
+journalctl -u vledger-gateway -f
+curl -s http://127.0.0.1:8088/api/health
+```
+
 ## License operations
 
 ```bash

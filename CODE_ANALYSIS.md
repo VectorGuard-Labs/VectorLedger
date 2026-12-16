@@ -1,6 +1,6 @@
 # VectorLedger Codebase Analysis
 
-**Version:** 2.0.0  
+**Version:** 2.1.0  
 **Repository:** https://github.com/VectorGuard-Labs/VectorLedger  
 **License:** BUSL-1.1  
 
@@ -8,7 +8,7 @@
 
 ## Executive Summary
 
-VectorLedger is a **production-grade, cryptographically verifiable financial ledger** written in Rust. It has been hardened over many releases (v1.5.7 through v2.0.0) with a strong focus on tamper detection, key management, and access control. The codebase demonstrates exceptional attention to security design, extensive testing, and a thorough CI/CD pipeline.
+VectorLedger is a **production-grade, cryptographically verifiable financial ledger** written in Rust. It has been hardened over many releases (v1.5.7 through v2.1.0) with a strong focus on tamper detection, key management, and access control. The codebase demonstrates exceptional attention to security design, extensive testing, and a thorough CI/CD pipeline.
 
 **Overall Rating: 9/10** for both production readiness and security.
 
@@ -39,6 +39,7 @@ VectorLedger is a **production-grade, cryptographically verifiable financial led
 - 530+ tests total (518 pre-existing + new hardening tests)
 - **Kani formal verification** — 21 proof harnesses covering WAL payload bounds, amount arithmetic, hash chain structure, MAC equality
 - **Mutation testing** (cargo-mutants) on `vledger-crypto` to verify test suite catches injected bugs
+- **Gateway regression suite** — `gateway/server.test.mjs` exercises the ledger-derived investigation facts with a fake ledger boundary; run with `node --test gateway/server.test.mjs`
 - Known-defect ratchet to prevent regression
 
 ### 4. RBAC & Authorization (Excellent)
@@ -71,6 +72,7 @@ VectorLedger is a **production-grade, cryptographically verifiable financial led
 - Static analysis script with two passes (correctness + security packages)
 - Full test suite (`cargo test --workspace`)
 - Client SDK tests (Python, TypeScript)
+- Browser gateway tests (`node --test gateway/server.test.mjs`) in a dedicated `Browser gateway` job
 - Known-defect ratchet
 - Formal verification (Kani proof harnesses) on push to main
 - Mutation testing (cargo-mutants) on crypto package on push to main
@@ -112,7 +114,9 @@ VectorLedger's design explicitly addresses the following attack vectors (from `S
 | Transaction forgery | Ed25519-signed WAL commits |
 | Duplicate entries | Idempotency key check at application + UNIQUE constraint at database layer |
 | Unauthorized high-value writes | Four-eyes dual-control workflow |
-| SQL injection | RBAC on logical plan, not raw SQL; client SDK allowlists; MCP LIKE escaping; FTS5 operator filtering |
+| SQL injection | RBAC on logical plan, not raw SQL; client SDK allowlists; MCP LIKE escaping; FTS5 operator filtering; browser gateway accepts no SQL |
+| Browser-side evidence substitution | Ledger-backed investigations lock every ledger-derived field; missing evidence stops (R1) |
+| Unauthorized gateway writes | The browser gateway is read-only and has no posting or approval endpoint |
 | Backup data exposure | AES-256-GCM encrypted backups; plaintext path structurally removed |
 | Backup symlink traversal | `canonicalize()` checks on every walk/extract entry |
 
@@ -122,12 +126,22 @@ VectorLedger's design explicitly addresses the following attack vectors (from `S
 - Organizational process failures outside the ledger engine's scope
 
 ### Defense-in-Depth Layers
-1. **Network layer:** TLS 1.3 mandatory, per-IP rate limiting
-2. **Authentication layer:** Argon2id passwords, brute-force lockout, session tokens with 32-byte OsRng nonces
-3. **Authorization layer:** RBAC on logical plans, four roles with principled capabilities
+1. **Network layer:** TLS 1.3 mandatory, per-IP rate limiting; the optional browser gateway refuses non-loopback HTTP without TLS
+2. **Authentication layer:** Argon2id passwords, brute-force lockout, session tokens with 32-byte OsRng nonces; gateway sessions are per-user and in-memory
+3. **Authorization layer:** RBAC on logical plans, four roles with principled capabilities; the gateway reuses the signed-in user's token and has no write endpoints
 4. **Data layer:** Hash chains, Ed25519 signatures, AES-256-GCM encryption, append-only constraints
 5. **Audit layer:** WORM log with independent hash chain, cryptographic audit packages
 6. **Deployment layer:** HSM integration (master key never on host in Model 2), fail-closed startup
+
+### Browser investigation data path
+
+The optional `gateway/server.mjs` process serves `index.html` and translates browser requests into fixed read-only ledger calls. It does not hold a ledger write handle or a copy of the ledger:
+
+- Entry, journal-line, and account rows come from `SELECT * FROM ledger`, `ledger_lines`, and `accounts`.
+- `VERIFY_ENTRY`, `VERIFY_CHAIN(N-1, N)`, and `MERKLE_ROOT(N, N)` provide the hash, chain-link, and Merkle facts.
+- `SELECT * FROM ledger` now exposes query-time `effective_status`, `reverses_entry_id`, `reversed_by`, `approved_by`, and `prev_hash`; `SELECT * FROM accounts` exposes the account policy fields (`require_four_eyes`, `exposure_limit`, `legal_hold`, etc.).
+- `LedgerStore::status_of_entry()` derives lifecycle state from the settlement and reversal indexes without mutating stored rows.
+- The UI locks ledger-derived inputs, returns R1 STOP when evidence is unavailable, and uses the gateway's `R5_THRESHOLD_AMOUNT` / `COUNTERPARTY_ALLOWLIST` policy explicitly rather than presenting it as ledger data.
 
 ---
 
@@ -138,12 +152,12 @@ VectorLedger's design explicitly addresses the following attack vectors (from `S
 - **No test failures:** 0 failures across entire workspace
 - **Supply chain clean:** cargo deny and cargo audit pass with expected documented exceptions
 - **CI pipeline green:** All checks format, clippy, test, audit, secret scan, dependency review
-- **Hardening history:** Each release from v1.5.7 through v2.0.0 added concrete security hardening
+- **Hardening history:** Each release from v1.5.7 through v2.1.0 added concrete security hardening
 - **Configuration defaults:** Prudent defaults (group_commit WAL sync, auth required, TLS enabled, mode 0o600 files)
 - **Fail-closed behavior:** Server refuses to start if HSM unreachable; auth bypass is compile-time feature gate only
 
 ### ⚠️ Considerations
-- **Version 2.0.0** — production-ready with v1.9.5 hardening carried forward; monitor release notes for any post-release fixes
+- **Version 2.1.0** — production-ready with v2.0.0 hardening carried forward; monitor release notes for any post-release fixes
 - **BUSL-1.1 license** — ensure compliance with your organization's licensing policies
 - **Complexity:** The codebase is extensive (30+ crates, 500+ tests) — deployment requires understanding of the architecture
 - **HSM dependency:** Production recommendations rely on PyHSM (Model 1 or Model 2); file-based key source is explicitly "dev/CI only"
@@ -177,7 +191,7 @@ The security design is thorough, well-documented, and implemented with Rust's ty
 
 ## Conclusion
 
-VectorLedger (v2.0.0) is a **highly production-ready, secure financial ledger engine**. The codebase exemplifies secure systems programming in Rust with:
+VectorLedger (v2.1.0) is a **highly production-ready, secure financial ledger engine**. The codebase exemplifies secure systems programming in Rust with:
 
 - Cryptographic primitives centralized and auditable
 - Comprehensive threat modeling and mitigation
@@ -189,4 +203,4 @@ VectorLedger (v2.0.0) is a **highly production-ready, secure financial ledger en
 **Recommendation:** This codebase is suitable for production deployment, particularly in environments requiring cryptographic integrity, auditability, and tamper detection (SOC 2, PCI-DSS, financial regulation contexts). The recommended deployment model uses remote PyHSM (Model 2) or AWS CloudHSM/Azure HSM for master key protection, with TLS 1.3 enforced and the four-eyes workflow active for high-value transactions.
 
 ---
-*Analysis performed on VectorLedger v2.0.0, Rust 1.80+, with cargo deny 0.21 and cargo-audit latest advisory database.*
+*Analysis performed on VectorLedger v2.1.0, Rust 1.80+, with cargo deny 0.21 and cargo-audit latest advisory database.*

@@ -4,7 +4,7 @@
 
 VectorLedger is a purpose-built, append-only financial ledger written entirely in Rust. Every journal entry is linked by a tamper-evident BLAKE3 hash chain, every page of data is encrypted at rest with AES-256-GCM, and every query result can carry a cryptographic Merkle proof proving the returned data has not been modified since it was written. Historical tampering is **cryptographically detectable** — any modification to a past record invalidates every hash in the chain from that point forward.
 
-Built by [VectorGuard Labs](https://vectorguardlabs.com) · **Version 2.0.0** · License: BUSL-1.1
+Built by [VectorGuard Labs](https://vectorguardlabs.com) · **Version 2.1.0** · License: BUSL-1.1
 
 ---
 
@@ -91,6 +91,7 @@ VectorLedger makes tampering **cryptographically detectable**:
 - **Natural-language queries** via `vledger sql --ask` (requires `OPENAI_API_KEY`)
 - **Client SDKs** for Go, Python, and TypeScript
 - **15 MCP tools** including 5 financial reasoning tools
+- **Ledger-backed browser investigation UI** — `index.html` is served by `gateway/server.mjs`, a dependency-free Node 18+ read-only gateway. Entry data, hashes, chain linkage, Merkle results, amount, lifecycle/reversal state, and account policy come from the ledger; ledger-derived fields are locked and missing evidence returns STOP
 
 ---
 
@@ -124,6 +125,8 @@ VectorLedger makes tampering **cryptographically detectable**:
    │  Master key sealed inside      │
    └────────────────────────────────┘
 ```
+
+An optional **browser investigation gateway** (`gateway/server.mjs`, Node 18+) sits in front of the native TLS listener. It serves `index.html` and a fixed read-only HTTP API on `127.0.0.1:8088` by default, holds the ledger TLS connection, and passes each signed-in user's ledger token through to the server. It stores no passwords and writes nothing to the ledger.
 
 ### Crates Overview
 
@@ -177,16 +180,16 @@ irm https://raw.githubusercontent.com/VectorGuard-Labs/VectorLedger/main/install
 
 ### Option 2 — Download a release binary
 
-Pre-built binaries for v2.0.0 are available on the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v2.0.0):
+Pre-built binaries for v2.1.0 are available on the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v2.1.0):
 
 | Platform | Filename | wget |
 |---|---|---|
-| Linux x86_64 (glibc) | `vledger-v2.0.0-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.0.0/vledger-v2.0.0-linux-x86_64.tar.gz` |
-| Linux x86_64 **musl** (fully static) | `vledger-v2.0.0-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.0.0/vledger-v2.0.0-linux-x86_64-musl.tar.gz` |
-| Linux ARM64 (glibc) | `vledger-v2.0.0-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.0.0/vledger-v2.0.0-linux-aarch64.tar.gz` |
-| Linux ARM64 **musl** (fully static) | `vledger-v2.0.0-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.0.0/vledger-v2.0.0-linux-aarch64-musl.tar.gz` |
-| macOS x86_64 | `vledger-v2.0.0-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.0.0/vledger-v2.0.0-macos-x86_64.tar.gz` |
-| macOS ARM64 (Apple Silicon) | `vledger-v2.0.0-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.0.0/vledger-v2.0.0-macos-aarch64.tar.gz` |
+| Linux x86_64 (glibc) | `vledger-v2.1.0-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-linux-x86_64.tar.gz` |
+| Linux x86_64 **musl** (fully static) | `vledger-v2.1.0-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-linux-x86_64-musl.tar.gz` |
+| Linux ARM64 (glibc) | `vledger-v2.1.0-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-linux-aarch64.tar.gz` |
+| Linux ARM64 **musl** (fully static) | `vledger-v2.1.0-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-linux-aarch64-musl.tar.gz` |
+| macOS x86_64 | `vledger-v2.1.0-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-macos-x86_64.tar.gz` |
+| macOS ARM64 (Apple Silicon) | `vledger-v2.1.0-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-macos-aarch64.tar.gz` |
 
 > **musl builds** (`*-musl`) are fully statically linked — no glibc dependency. Use them for Alpine Linux, distroless containers, or any system with an older or non-standard libc.
 
@@ -194,15 +197,15 @@ Each release is accompanied by a checksums file and a CycloneDX SBOM. Verify bef
 
 ```bash
 # Verify SHA-256 checksum
-sha256sum -c vledger-v2.0.0-checksums.txt
+sha256sum -c vledger-v2.1.0-checksums.txt
 
 # Verify cosign signature (keyless OIDC)
 cosign verify-blob \
-  --certificate vledger-v2.0.0-checksums.txt.sig.pem \
-  --signature   vledger-v2.0.0-checksums.txt.sig \
-  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v2.0.0" \
+  --certificate vledger-v2.1.0-checksums.txt.sig.pem \
+  --signature   vledger-v2.1.0-checksums.txt.sig \
+  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v2.1.0" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  vledger-v2.0.0-checksums.txt
+  vledger-v2.1.0-checksums.txt
 ```
 
 ### Option 3 — Build from source
@@ -294,6 +297,19 @@ vledger mcp --bind 127.0.0.1:3000
 # { "mcpServers": { "vledger": { "url": "http://127.0.0.1:3000/sse" } } }
 ```
 
+### 7. Start the browser investigation UI (optional)
+
+```bash
+# Start the ledger, then in another terminal create an analyst account.
+vledger start --data-dir ./vledger-data
+vledger user create --username analyst1 --role auditor
+
+# Serve index.html and the read-only API on http://127.0.0.1:8088.
+VLEDGER_CA_CERT=./vledger-data/catalog/tls_cert.pem node gateway/server.mjs
+```
+
+Open `http://127.0.0.1:8088` and sign in with a ledger account (the `auditor` role can run `VERIFY_*` but cannot post). The gateway runs fixed read-only statements; see `gateway/README.md` for `R5_THRESHOLD_AMOUNT`, `COUNTERPARTY_ALLOWLIST`, TLS, and session settings.
+
 ---
 
 ## SQL Dialect
@@ -304,9 +320,9 @@ VectorLedger implements a **financial-ledger SQL dialect** parsed by the `sqlpar
 
 | Table | Description | Key Columns |
 |---|---|---|
-| `ledger` | Journal entries | `sequence`, `id`, `status`, `description`, `domain`, `effective_at`, `posted_at`, `external_ref`, `content_hash`, `chain_hash`, `lines`, `metadata` |
+| `ledger` | Journal entries | `sequence`, `id`, `status`, `description`, `domain`, `effective_at`, `posted_at`, `external_ref`, `content_hash`, `chain_hash`, `lines`, `metadata`, `effective_status`, `reverses_entry_id`, `reversed_by`, `approved_by`, `prev_hash` |
 | `ledger_lines` | Debit/credit lines | `date`, `sequence`, `entry_id`, `description`, `domain`, `account_id`, `dr_cr`, `amount`, `currency`, `status`, `metadata` |
-| `accounts` | Chart of accounts | `id`, `code`, `name`, `account_type`, `currency`, `status`, `domain`, `balance` |
+| `accounts` | Chart of accounts | `id`, `code`, `name`, `account_type`, `currency`, `status`, `domain`, `balance`, `require_non_negative_balance`, `exposure_limit`, `require_four_eyes`, `legal_hold`, `parent_id`, `created_at` |
 
 ### Supported Operations
 
@@ -340,6 +356,18 @@ INSERT INTO ledger (debit_account, credit_account, amount, description, currency
 INSERT INTO accounts (code, name, account_type, currency, domain)
   VALUES ('CASH', 'Cash Account', 'Asset', 'USD', 'main');
 ```
+
+### Browser gateway and investigation UI
+
+The browser UI (`index.html`) is served by `gateway/server.mjs`, a dependency-free Node 18+ process that holds the TLS connection to `vledger start` and exposes a small read-only HTTP API. Users sign in with their own ledger accounts; RBAC and the WORM audit log apply per user. The gateway issues only fixed, validated statements, and the browser renders ledger text escaped.
+
+```bash
+vledger start --data-dir ./vledger-data
+VLEDGER_CA_CERT=./vledger-data/catalog/tls_cert.pem node gateway/server.mjs
+# open http://127.0.0.1:8088 and sign in
+```
+
+When served by the gateway, investigations are **ledger-backed**: entry data, hashes, chain link, Merkle commitment, amount, lifecycle status, reversal links and account policy (`require_four_eyes`, exposure limits) come from the ledger. Ledger-derived fields are locked in the form; missing evidence makes R1 stop rather than accepting a browser-typed answer. Only policy not stored in the ledger (R5 threshold, counterparty allow-list) is supplied by gateway configuration or the analyst. See `gateway/README.md` for configuration and security properties.
 
 ### Not Supported
 
@@ -571,7 +599,7 @@ vledger-mcp \
 
 ```bash
 curl http://127.0.0.1:3000/health
-# {"ok":true,"service":"vledger-mcp","version":"1.9.5","tools":15,
+# {"ok":true,"service":"vledger-mcp","version":"2.1.0","tools":15,
 #  "agent_queries_used":3,"agent_queries_limit":100,"agent_queries_remaining":97}
 ```
 
@@ -830,6 +858,10 @@ vledger-bench \
 ---
 
 ## Changelog
+
+### v2.1.0
+
+- **Browser investigations are ledger-backed:** `index.html` no longer treats browser-entered answers as ledger evidence when served by `gateway/server.mjs`. The gateway now queries the entry, journal lines, account policy, `VERIFY_ENTRY`, `VERIFY_CHAIN`, and `MERKLE_ROOT`, and the UI runs R1–R11 on that response with ledger-derived fields locked. Missing evidence produces `STOP` instead of a guess. The gateway exposes the configured R5 threshold to the UI and uses ledger `require_four_eyes`, `approved_by`, and append-only reversal state instead of status-only proxies. Added `gateway/server.test.mjs` (run with `node --test gateway/server.test.mjs`) and extended `SELECT * FROM ledger` / `SELECT * FROM accounts` with the policy and lifecycle columns needed for this.
 
 ### v1.9.5
 

@@ -585,4 +585,93 @@ mod tests {
         let count = run_read(&store, "SELECT COUNT(sequence) FROM ledger");
         assert!(matches!(count.rows[0].values[0], Value::BigInt(1)));
     }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // LEDGER-DERIVED FACTS (policy + lifecycle)
+    // ══════════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn accounts_projection_exposes_policy_fields() {
+        let (_dir, mut store) = setup();
+        let mut cash = Account::new("CASH", "Cash", AccountType::Asset, "USD", "main");
+        cash.require_four_eyes = true;
+        cash.exposure_limit = Some(250_000);
+        cash.legal_hold = true;
+        let cash = store.create_account(cash).unwrap();
+
+        let result = run_read(&store, "SELECT * FROM accounts WHERE code = 'CASH'");
+        assert_eq!(result.rows.len(), 1);
+        let row = &result.rows[0];
+        let get = |name: &str| row.get(name).expect(name);
+        assert_eq!(get("code"), &Value::Text("CASH".into()));
+        assert_eq!(get("require_four_eyes"), &Value::Bool(true));
+        assert_eq!(get("exposure_limit"), &Value::BigInt(250_000));
+        assert_eq!(get("legal_hold"), &Value::Bool(true));
+        assert_eq!(get("require_non_negative_balance"), &Value::Bool(true));
+        assert!(matches!(get("parent_id"), Value::Null));
+        assert!(matches!(get("created_at"), Value::Timestamp(_)));
+        assert!(result.columns.contains(&"exposure_limit".to_string()));
+        assert!(cash != uuid::Uuid::nil());
+    }
+
+    #[test]
+    fn ledger_projection_exposes_derived_reversal_status() {
+        let (_dir, mut store) = setup();
+        let (cash, rev) = mk_accounts(&mut store);
+        let seq = seed(&mut store, cash, rev, 4_200);
+
+        let before = run_read(
+            &store,
+            &format!("SELECT * FROM ledger WHERE sequence = {seq}"),
+        );
+        assert_eq!(
+            before.rows[0].get("effective_status"),
+            Some(&Value::Text("Posted".into()))
+        );
+        assert_eq!(
+            before.rows[0].get("reversed_by"),
+            Some(&Value::Text(String::new()))
+        );
+
+        let original = store.get_entry_by_sequence(seq).unwrap();
+        store
+            .reverse_entry(original.id, "reversal", "main")
+            .unwrap();
+
+        let after = run_read(
+            &store,
+            &format!("SELECT * FROM ledger WHERE sequence = {seq}"),
+        );
+        assert_eq!(
+            after.rows[0].get("effective_status"),
+            Some(&Value::Text("Reversed".into()))
+        );
+        let reversed_by = after.rows[0].get("reversed_by").unwrap().to_string();
+        assert!(
+            !reversed_by.is_empty(),
+            "reversed_by must carry the reversal id"
+        );
+
+        let reversal_seq = store
+            .get_entry_by_sequence(seq + 1)
+            .expect("reversal entry")
+            .sequence;
+        let reversal = run_read(
+            &store,
+            &format!("SELECT * FROM ledger WHERE sequence = {reversal_seq}"),
+        );
+        assert_eq!(
+            reversal.rows[0].get("effective_status"),
+            Some(&Value::Text("Reversal".into()))
+        );
+        assert_eq!(
+            reversal.rows[0].get("reverses_entry_id"),
+            Some(&Value::Uuid(original.id.to_string()))
+        );
+        assert_eq!(
+            reversal.rows[0].get("approved_by"),
+            Some(&Value::Text(String::new()))
+        );
+        assert!(reversal.columns.contains(&"effective_status".to_string()));
+    }
 }

@@ -96,8 +96,10 @@ Every command below takes `--data-dir "$DATA"` (also `-d`). Offline commands ope
 Stop everything that can write, in this order. Do not use `kill -9`: it can lose transactions that are not yet fsynced.
 
 ```bash
-# 1. Upstream writers: bank connectors, ingest jobs, MCP/AI agents, application clients
-sudo systemctl stop vledger-ingest vledger-mcp
+# 1. Upstream writers: bank connectors, ingest jobs, MCP/AI agents, application clients,
+#    and the optional browser investigation gateway (read-only, but stop it so analysts
+#    cannot load entries while the ledger is being archived).
+sudo systemctl stop vledger-ingest vledger-mcp vledger-gateway 2>/dev/null || true
 
 # 2. Replication (Growth/Enterprise): stop the replica first, then the primary
 #    (services started with `vledger start-replica` / `vledger start-primary`)
@@ -117,7 +119,7 @@ timeout 60 tail --pid="$(cat /var/run/vledger.pid)" -f /dev/null
 Disable the units so nothing restarts them while you work:
 
 ```bash
-sudo systemctl disable vledger vledger-mcp vledger-ingest
+sudo systemctl disable vledger vledger-mcp vledger-ingest vledger-gateway 2>/dev/null || true
 ```
 
 ## 5. Verify the ledger
@@ -159,6 +161,7 @@ Notes:
 - The command exits non-zero if any balance in `balances.csv` does not match the journal.
 - CSV files contain text exactly as stored. If you open them in a spreadsheet, treat any cell that starts with `=`, `+`, `-`, or `@` as data, not a formula. Prefer `entries.jsonl` for anything automated.
 - The export writes a `LedgerExported` event to the audit log.
+- If analysts used the browser investigation UI, preserve its policy context with the archive: `R5_THRESHOLD_AMOUNT`, `COUNTERPARTY_ALLOWLIST`, and the ledger TLS trust settings document how investigations were configured. They are operator configuration, not ledger data, and are not included in `vledger export` or backups.
 
 **Reconcile against the successor system.** After loading the data into its new home, compare entry count, line count, and every account balance with `manifest.json` and `balances.csv`. Do not sign off until they match.
 
@@ -271,8 +274,9 @@ crontab -l | grep -i vledger            # remove any backup/verify/ingest jobs
 Also remove:
 
 - MCP client configuration (for example `.mcp.json`, `.kiro/settings/mcp.json`, or the equivalents for other agent tools) on developer and agent machines.
+- The optional browser investigation gateway: stop `gateway/server.mjs`, remove any `vledger-gateway.service` unit, its environment file, and any deployment-specific local copies of `index.html`. Gateway sessions are in memory, so stopping the process discards them.
 - The service account (`vledger`) and its home or log directories, such as `/opt/vledger/logs`.
-- Firewall and security-group rules for the native listener (default `127.0.0.1:5433`), pgwire (`5432`), the MCP server (default `127.0.0.1:3000`), metrics (default `127.0.0.1:9090`), and the replication port set in `replication.json`.
+- Firewall and security-group rules for the native listener (default `127.0.0.1:5433`), pgwire (`5432`), the MCP server (default `127.0.0.1:3000`), the browser gateway (default `127.0.0.1:8088`), metrics (default `127.0.0.1:9090`), and the replication port set in `replication.json`.
 - Monitoring and alerting targets that scrape the metrics endpoint.
 
 ### 11.2 Revoke access and secrets
