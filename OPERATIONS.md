@@ -1,6 +1,6 @@
 # VectorLedger — Production Operations Runbook
 
-**Version:** 1.7.0  
+**Version:** 2.0.0  
 **Audience:** System administrators and on-call engineers responsible for deployed VectorLedger instances.
 
 This is the operator bible for VectorLedger. Read it end-to-end before going to production.
@@ -104,29 +104,29 @@ irm https://raw.githubusercontent.com/VectorGuard-Labs/VectorLedger/main/install
 
 ### Install from Release Binary
 
-Download from the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v1.9.5):
+Download from the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v2.0.0):
 
 | Platform | Filename | wget |
 |---|---|---|
-| Linux x86_64 (glibc) | `vledger-v1.9.5-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-linux-x86_64.tar.gz` |
-| Linux x86_64 **musl** (fully static) | `vledger-v1.9.5-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-linux-x86_64-musl.tar.gz` |
-| Linux ARM64 (glibc) | `vledger-v1.9.5-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-linux-aarch64.tar.gz` |
-| Linux ARM64 **musl** (fully static) | `vledger-v1.9.5-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-linux-aarch64-musl.tar.gz` |
-| macOS x86_64 | `vledger-v1.9.5-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-macos-x86_64.tar.gz` |
-| macOS ARM64 (Apple Silicon) | `vledger-v1.9.5-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v1.9.5/vledger-v1.9.5-macos-aarch64.tar.gz` |
+| Linux x86_64 (glibc) | `vledger-v2.0.0-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.0.0/vledger-v2.0.0-linux-x86_64.tar.gz` |
+| Linux x86_64 **musl** (fully static) | `vledger-v2.0.0-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.0.0/vledger-v2.0.0-linux-x86_64-musl.tar.gz` |
+| Linux ARM64 (glibc) | `vledger-v2.0.0-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.0.0/vledger-v2.0.0-linux-aarch64.tar.gz` |
+| Linux ARM64 **musl** (fully static) | `vledger-v2.0.0-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.0.0/vledger-v2.0.0-linux-aarch64-musl.tar.gz` |
+| macOS x86_64 | `vledger-v2.0.0-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.0.0/vledger-v2.0.0-macos-x86_64.tar.gz` |
+| macOS ARM64 (Apple Silicon) | `vledger-v2.0.0-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.0.0/vledger-v2.0.0-macos-aarch64.tar.gz` |
 
 > **musl builds:** The `*-musl` binaries are fully statically linked — they have no dependency on glibc and run on any Linux distribution, including Alpine, distroless containers, and systems with older glibc versions. Use them for containerised deployments.
 
 **Verify before deploying:**
 ```bash
-sha256sum -c vledger-v1.9.5-checksums.txt
+sha256sum -c vledger-v2.0.0-checksums.txt
 
 cosign verify-blob \
-  --certificate vledger-v1.9.5-checksums.txt.sig.pem \
-  --signature   vledger-v1.9.5-checksums.txt.sig \
-  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v1.9.5" \
+  --certificate vledger-v2.0.0-checksums.txt.sig.pem \
+  --signature   vledger-v2.0.0-checksums.txt.sig \
+  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v2.0.0" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  vledger-v1.9.5-checksums.txt
+  vledger-v2.0.0-checksums.txt
 ```
 
 ### Build from Source

@@ -293,7 +293,7 @@ Only after the step 10 checklist is signed off:
 sudo rm -rf "$DATA"                      # wal/ pages/ indexes/ catalog/ audit/ keys/ foureyes/ vledger.db license.json
 ```
 
-Also delete plaintext remnants: old backups and their `.key` sidecars that are not part of the archive, `keys/master_key.hex` if the `file` key source was used, temporary files, replica copies on other hosts, and any scratch copies from the restore drill.
+Also delete plaintext remnants: old backups and their `.key` sidecars that are not part of the archive, `keys/master_key.hex` if the `file` key source was used, temporary files, replica copies on other hosts, and any scratch copies from the restore drill. Note: data directory format is unchanged from v1.9.5, so existing archives remain valid.
 
 ### 11.4 The master key
 
