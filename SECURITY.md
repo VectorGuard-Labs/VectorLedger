@@ -617,15 +617,15 @@ Every release is:
 2. Accompanied by a SHA-256 checksums file (`vledger-<version>-checksums.txt`) covering every archive and the SBOM
 3. Accompanied by a CycloneDX SBOM (`vledger-<version>-sbom.cdx.json`)
 
-v2.3.0 was built and uploaded by the maintainer, not by the GitHub Actions release workflow, and is **not** cosign-signed. The workflow in `.github/workflows/release.yml` adds keyless cosign signatures (`.sig` / `.sig.pem`) for the checksums file and SBOM; it is currently disabled. A release has signatures only if those files are listed on its release page.
+v2.3.5 was built and uploaded by the maintainer, not by the GitHub Actions release workflow, and is **not** cosign-signed. The workflow in `.github/workflows/release.yml` adds keyless cosign signatures (`.sig` / `.sig.pem`) for the checksums file and SBOM; it is currently disabled. A release has signatures only if those files are listed on its release page.
 
 **Verify a release:**
 ```bash
 # Linux — checks the archives you downloaded; the others are skipped
-sha256sum -c --ignore-missing vledger-v2.3.0-checksums.txt
+sha256sum -c --ignore-missing vledger-v2.3.5-checksums.txt
 
 # macOS
-shasum -a 256 -c --ignore-missing vledger-v2.3.0-checksums.txt
+shasum -a 256 -c --ignore-missing vledger-v2.3.5-checksums.txt
 ```
 
 Each line must end in `OK`. Download the checksums file from the release page over HTTPS. Inspect the SBOM with a scanner such as Grype or OSV-Scanner before deployment.
