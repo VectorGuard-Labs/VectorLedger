@@ -42,13 +42,3 @@ pub fn shutdown_token(component: &'static str) -> CancellationToken {
 
     shutdown
 }
-
-/// Map a license tier to MCP's monthly query limit.
-pub fn mcp_limit_for_tier(tier: &vledger_license::LicenseTier) -> u64 {
-    match tier {
-        vledger_license::LicenseTier::Starter => vledger_mcp::LIMIT_STARTER,
-        vledger_license::LicenseTier::Growth => vledger_mcp::LIMIT_GROWTH,
-        vledger_license::LicenseTier::Enterprise => vledger_mcp::LIMIT_UNLIMITED,
-        vledger_license::LicenseTier::Free => vledger_mcp::LIMIT_STARTER,
-    }
-}

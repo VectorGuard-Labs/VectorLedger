@@ -290,9 +290,10 @@ vledger status --data-dir /var/lib/vledger/data
 | `vledger-data/pages/` | AES-256-GCM encrypted database pages |
 | `vledger-data/indexes/` | SQLite secondary indexes for sequence-range scans |
 | `vledger-data/catalog/` | User accounts, metadata, VERSION file |
+| `vledger-data/approval_policy.json` | Optional dual-approval thresholds (see Approval Workflow) |
 | `vledger-data/audit/` | WORM audit log (`audit.log`) |
 | `vledger-data/keys/` | Key source config (`key_source.json`), TLS cert/key |
-| `vledger-data/foureyes/` | Four-eyes approval queue (JSONL files) |
+| `vledger-data/foureyes/` | Approval queue for agent-prepared and four-eyes entries (JSONL, mode 0600) |
 | `vledger-data/snapshots/` | Backup archives |
 
 ### `keys/key_source.json`
@@ -542,7 +543,7 @@ vledger start \
 | Flag | Default | Description |
 |---|---|---|
 | `--bind <ADDR>` | `127.0.0.1:5433` | Bind address |
-| `--pgwire` | off | Enable pgwire on port 5432 (Starter+) |
+| `--pgwire` | off | Enable pgwire on port 5432 (Growth+) |
 | `--with-proofs` | off | Attach Merkle proof NOTICE to every SELECT |
 | `--wal-sync-mode <MODE>` | `group_commit` | `per_record` \| `group_commit` |
 | `--group-commit-delay-ms <MS>` | `2` | Group commit flush interval |
@@ -649,8 +650,7 @@ vledger mcp --bind 127.0.0.1:3000
 # Explicit network mode
 vledger mcp \
   --bind 127.0.0.1:3000 \
-  --server 127.0.0.1:5433 \
-  --username admin
+  --server 127.0.0.1:5433
 ```
 
 | Flag | Default | Description |
@@ -658,8 +658,28 @@ vledger mcp \
 | `--bind <ADDR>` | `127.0.0.1:3000` | MCP server bind address |
 | `--server <HOST:PORT>` | — | Proxy to a running `vledger start` instance |
 | `--ca-cert <PATH>` | — | CA cert for non-loopback TLS |
-| `-u, --username <USER>` | — | Falls back to `VLEDGER_CLI_USER` |
-| `-p, --password <PASS>` | — | Falls back to `VLEDGER_CLI_PASSWORD` |
+
+The MCP server holds no credentials. Each client logs in on `initialize` with an `Authorization: Basic` header carrying the person's own username and password; every tool call runs as that person. See [Approval Workflow](#approval-workflow).
+
+### `vledger approval`
+
+Review and decide entries waiting for human sign-off: entries an AI agent prepared over MCP, and SQL inserts that touched a `require_four_eyes` account. Uses a running `vledger start` (auto-detected on port 5433 or `--server`), otherwise opens the data directory.
+
+```bash
+vledger approval list
+vledger approval show <ID>
+vledger approval approve <ID>
+vledger approval reject <ID> --reason "wrong vendor"
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `-u, --username <USER>` | — | Falls back to `VLEDGER_CLI_USER` (prompted if both are absent) |
+| `-p, --password <PASS>` | — | Falls back to `VLEDGER_CLI_PASSWORD` (prompted if both are absent) |
+| `--server <HOST:PORT>` | auto-detect | Running `vledger start` instance |
+| `--ca-cert <PATH>` | — | CA cert for non-loopback TLS |
+
+Only an operator or admin who is not the requester can approve or reject, and each approver can sign a request once. The last required approval posts the entries.
 
 ---
 
@@ -776,7 +796,7 @@ vledger backup-verify \
 
 ### `vledger rotate-keys`
 
-Rotate all HSM key slots (Enterprise tier — HSM license feature required). Non-destructive: existing ciphertext remains decryptable. Records audit events.
+Rotate all HSM key slots (Enterprise or Enterprise Plus tier — HSM license feature required). Non-destructive: existing ciphertext remains decryptable. Records audit events.
 
 ```bash
 # Model 1 — local PyHSM
@@ -844,7 +864,7 @@ vledger audit-export \
 | `--from <RFC3339>` | — | Start of date range |
 | `--to <RFC3339>` | — | End of date range |
 
-Export range limits: Free = 30 days, Starter = 90 days, Growth/Enterprise = unlimited.
+Export range limits: Free = 30 days, Growth / Enterprise / Enterprise Plus = unlimited.
 
 ---
 
@@ -1256,7 +1276,7 @@ The value is cached from a background TLS reachability probe that never authenti
 
 ```bash
 curl http://127.0.0.1:3000/health
-# {"ok":true,"service":"vledger-mcp","version":"2.2.5","tools":15,...}
+# {"ok":true,"service":"vledger-mcp","version":"2.2.5","tools":21,...}
 ```
 
 ### Prometheus Metrics
@@ -1433,7 +1453,7 @@ A backup that has never been tested in a restore is not a verified backup. Perfo
 
 ## 8. Key Rotation
 
-Key rotation requires Enterprise tier (HSM license feature).
+Key rotation requires Enterprise or Enterprise Plus tier (HSM license feature).
 
 ```bash
 # Model 1 — local PyHSM
@@ -1460,7 +1480,7 @@ Key rotation is **non-destructive**:
 
 ## 9. Replication Setup
 
-Replication requires Growth or Enterprise tier.
+Replication requires Growth, Enterprise, or Enterprise Plus tier. The primary accepts up to 1 replica on Growth, 4 on Enterprise, and 9 on Enterprise Plus. A replica over the limit is rejected during the handshake with `replica limit reached` and retries with back-off; free a slot or upgrade the primary's license, then restart the primary.
 
 ### Architecture
 
@@ -1560,7 +1580,7 @@ vledger sql --server 10.0.1.11:5433 --username admin \
 
 ## 10. HSM Integration
 
-HSM is an Enterprise tier feature.
+HSM is an Enterprise and Enterprise Plus feature.
 
 ### Model 1 — Local PyHSM
 
@@ -1616,7 +1636,7 @@ curl -k https://pyhsm.internal.example.com:8443/health  # Model 2
 
 ## 11. pgwire Setup
 
-pgwire requires Starter or higher license.
+pgwire requires Growth or higher license.
 
 ### Enable pgwire
 
@@ -1663,7 +1683,7 @@ NOTICE:  Merkle root: 5a8b9ce38e7e95d66070c74d889fbe1811d9a19e459889839fc2384780
 
 ## 12. MCP Server Setup
 
-MCP requires AgenticAI license feature (Starter, Growth, or Enterprise).
+MCP requires AgenticAI license feature (Growth, Enterprise, or Enterprise Plus).
 
 ### Start the MCP Server
 
@@ -1671,12 +1691,10 @@ MCP requires AgenticAI license feature (Starter, Growth, or Enterprise).
 # With a running vledger start (auto-detects port 5433, recommended)
 vledger mcp --bind 127.0.0.1:3000
 
-# Standalone with explicit server target
+# Standalone binary (direct mode only: opens the data directory)
 vledger-mcp \
   --data-dir ./vledger-data \
-  --bind 127.0.0.1:3000 \
-  --server 127.0.0.1:5433 \
-  --username admin
+  --bind 127.0.0.1:3000
 ```
 
 ### Local AI Agent (Ollama)
@@ -1700,6 +1718,8 @@ Start the MCP server first, then:
 ollama serve            # skip if Ollama already runs as a background service
 ollama pull qwen3.5:9b
 ```
+
+The script logs in as you. It reads `VLEDGER_CLI_USER` / `VLEDGER_CLI_PASSWORD` or prompts for them, and the agent then has your role: an auditor can read, an operator can also prepare entries. It refuses an `--mcp-url` that is not on this machine, since your password is sent to it.
 
 **Step 2 — Ask a question (single prompt):**
 
@@ -1728,7 +1748,7 @@ Each tool the model calls is printed to stderr as `→ tool: <name>`.
 - A non-loopback `--ollama-url` is refused, so requests cannot be routed to a remote inference host.
 - The script uses only the Python standard library (Python 3.10+) — nothing to install.
 - The `instructions` field from the server's `initialize` response (`AGENT_SYSTEM_PROMPT`) is used as the model's system prompt, so the financial-domain rules apply.
-- One script run (single prompt or interactive session) sends one `initialize`, i.e. one Agent Query.
+- One script run (single prompt or interactive session) sends one `initialize`, i.e. one Agent Query. The script sends the returned `Mcp-Session-Id` header with every tool call. If the session expires (30 minutes idle or 2 hours total), the script prints a notice, sends a new `initialize` (one more Agent Query), and retries the tool call once.
 
 ---
 
@@ -1739,48 +1759,100 @@ You can confirm the MCP server is reachable and tools are loaded:
 ```bash
 # Health check — returns tool count and agent query usage
 curl http://127.0.0.1:3000/health
-# {"ok":true,"service":"vledger-mcp","version":"2.2.5","tools":15,
-#  "agent_queries_used":0,"agent_queries_limit":100,"agent_queries_remaining":100}
+# {"ok":true,"service":"vledger-mcp","version":"2.2.5","tools":21,
+#  "agent_queries_used":0,"agent_query_counter_verified":true,"agent_queries_limit":100,
+#  "agent_queries_remaining":100,"active_sessions":0,"session_timeout_secs":1800,
+#  "session_max_age_secs":7200}
 ```
 
-If `tools` shows `15`, the server is healthy and all tools are registered.
+If `tools` shows `21`, the server is healthy and all tools are registered.
 
-### All 15 MCP Tools
+### All 21 MCP Tools
 
 | Tool | Category | Description |
 |---|---|---|
 | `query_ledger` | Query | Run any SELECT, BALANCE(), VERIFY_CHAIN(), MERKLE_ROOT() |
-| `post_entry` | Write | Record a new double-entry journal entry |
+| `prepare_entry` | Entry request | Validate an entry and queue it for human approval (posts nothing) |
+| `get_approval_status` | Entry request | Pending, approved (with sequences), or rejected (with reason) |
 | `get_balance` | Query | Current balance of any account |
 | `list_accounts` | Query | All accounts with balances (optional domain/currency filter, default limit 500) |
 | `query_ledger_lines` | Query | Individual debit/credit lines |
 | `verify_chain` | Integrity | Verify the BLAKE3 hash chain |
 | `merkle_root` | Integrity | BLAKE3 Merkle commitment over a sequence range |
+| `verify_entry` | Integrity | Recompute one entry's content and chain hashes and check its link to the previous entry |
+| `get_entry_status` | Integrity | One entry's lifecycle status (Posted, Reversed, Reversal, Pending, Settled, Failed), approver, and reversal links |
+| `get_inclusion_proof` | Integrity | Merkle inclusion proof that an entry belongs to a sequence range, verifiable offline against the `merkle_root` result |
 | `explain_balance` | Reasoning | Why is an account at its current balance? |
 | `reconcile_account` | Reasoning | Does stored balance match sum(posted lines)? |
 | `find_policy_violations` | Reasoning | Large transactions, pending-too-long, missing refs, failures |
 | `summarize_period` | Reasoning | Natural-language period summary with Merkle commitment |
 | `audit_report` | Reasoning | Full cryptographic audit evidence report |
+| `run_compliance_check` | Compliance | Evaluate SOC 2 or PCI-DSS controls with PASS/FAIL/WARN evidence per control (admin/auditor role, `compliance_report` license feature) |
+| `query_audit_log` | Compliance | Recent audit log events with a check of the audit log's own hash chain (admin/auditor role) |
 | `resolve_account` | Identity | Resolve name/code/UUID → authoritative account ID |
 | `propose_correction` | Correction | Show reversal+correction plan (writes nothing) |
-| `execute_correction` | Correction | Execute confirmed reversal + correction |
+| `request_correction` | Correction | Queue a reversal + corrected entry, built from the ledger's record, for human approval (requires `reason`) |
 
-All tools execute through the same RBAC pipeline as direct SQL — no tool bypasses authorization.
+**Execution modes:** all 21 tools work the same way in both modes.
+
+- **Network mode (recommended for production):** `vledger mcp --server 127.0.0.1:5433` (or auto-detected when `vledger start` is running). The MCP server never opens the data directory; every tool, including `get_inclusion_proof`, `run_compliance_check`, and `query_audit_log`, is executed by the ledger server against its own ledger, audit log, license, and compliance evidence, as the logged-in user. The ledger server stays the single authority over ledger state, transactions, access control, verification, audit history, and compliance.
+- **Direct mode:** `vledger mcp` with no server running, or the standalone `vledger-mcp` binary. The MCP process opens the data directory itself and calls the same server-side code, so results and access rules are identical. Use it for single-user or offline work.
+
+All tools execute through the same RBAC pipeline as direct SQL, as the logged-in user — no tool bypasses authorization. All SQL from MCP is read-only.
+
+### Approval Workflow
+
+An agent cannot post entries, approve them, or write with SQL. It prepares entries; people approve them.
+
+1. **Prepare.** `prepare_entry` / `request_correction` validate the entry against the ledger (accounts, currency, balances, exposure limits, tenant scope) and queue it in `<data_dir>/foureyes/`. The requester needs an operator or admin role. `prepare_entry` requires an `idempotency_key`; the same key returns the same request. `request_correction` takes only the sequence and corrected amount and builds the reversal and corrected entries from the ledger's record.
+2. **Authorize.** `vledger approval approve <ID>` by an operator or admin who is not the requester. The server refuses approval commands from agent connections, and MCP has no approve tool.
+3. **Commit.** The final approval posts the entries with `approved_by` set to the approvers. The ledger re-validates at commit. Each entry carries the idempotency key `<request key>#<n>`, so retrying an approval after a crash never double-posts.
+
+| Request | Approvers |
+|---|---|
+| Agent-prepared entry | 1 |
+| Agent-prepared, largest entry ≥ the currency's threshold | 2 different people |
+| Agent-prepared, touches a `require_four_eyes` account | 2 different people |
+| A person's SQL insert touching a `require_four_eyes` account | 1 other person |
+
+Thresholds are in minor units in `<data_dir>/approval_policy.json` (default `1000000` for every currency). A missing file uses the default; an invalid file stops the server or command from starting, so a typo cannot loosen the policy.
+
+```json
+{ "dual_approval_threshold": { "default": 1000000, "JPY": 150000000 } }
+```
+
+Audit events (hash-chained, written before each state change; a failed write refuses the change): `approval_requested` (requester, agent session and client, entries, amount, required approvals, reason), `approval_granted`, `approval_rejected`, `approved_entry_posted` (entry, requester, agent session, approvers).
+
+pgwire inserts that touch a four-eyes account still fail with `FourEyesRequired`; use the TLS client or `vledger sql`.
+
+#### Corrections
+
+`request_correction(sequence, correct_amount_minor_units, reason)` requires a reason of 10–1,000 characters and builds both entries from the ledger's record of the original. When approved:
+
+- The original is re-checked first: hash verification must pass and its status must still be `Posted`. If it was reversed after the request, approval fails with "reject this request".
+- The reversal is appended through the ledger's linked-reversal path (`reverses_entry_id` = original; the original's status reads `Reversed`). The original row is never rewritten.
+- The corrected entry is appended at the new amount.
+- Both carry `approved_by` and `metadata.correction` (approval ID, original ID and sequence, reason, requester, agent session, approvers, and the reversal ID on the corrected entry). The metadata is covered by each entry's content hash.
+- Each `approved_entry_posted` audit event records `entry_chain_hash` and `corrects_entry_id`; `vledger approval show <ID>` prints the posted chain hashes. Check them with `SELECT VERIFY_ENTRY(<seq>)` and `SELECT VERIFY_CHAIN()`.
+
+If a crash interrupts an approval after the reversal is committed, approving again finds that reversal (by its approval ID) and posts only the corrected entry.
 
 ### Agent Query Billing and Session Expiry
 
-**One Agent Query** is counted per `initialize` JSON-RPC request (one conversation).
+One **Agent Query** is counted for each MCP `initialize` request and each successful `vledger sql --ask` translation. Both draw on the same monthly count.
 
-**Session idle timeout:** 30 minutes (`session_timeout_secs` in MCP config). After 30 minutes of inactivity, the next question starts a new Agent Query.
+**Sessions:** each `initialize` opens a session for that client and returns its ID in the `Mcp-Session-Id` response header. Every `tools/call` must send that header back; a call without a valid session is refused with JSON-RPC error code `-32001`. All tool calls inside a session count as one Agent Query. A session ends after 30 minutes without a request (`session_timeout_secs`) or 2 hours after it opened (`session_max_age_secs`), whichever comes first, and the client must `initialize` again (one more Agent Query). `mcp-ollama.py` does this automatically and prints a notice.
 
 | Tier | Monthly Limit |
 |---|---|
 | Free | Disabled |
-| Starter | 10 |
 | Growth | 100 |
 | Enterprise | Unlimited |
+| Enterprise Plus | Unlimited |
 
-Counter stored in `<data_dir>/mcp_queries.json`. Resets automatically on the first day of each UTC month — no restart required.
+Counter stored in `<data_dir>/mcp_queries.json`, signed with a key bound to the licensee. Resets automatically on the first day of each UTC month — no restart required. The MCP server and `vledger sql --ask` re-read the file before every query, so they share one count.
+
+**Counter missing or failed verification (Growth):** Agent Queries are refused with a message naming the problem, and `/health` reports `"agent_query_counter_verified": false`. Run `vledger license install <license.json>` to write a new counter. Installing again, or installing a renewal for the same licensee, keeps a valid count. After upgrading from a version with the unsigned counter, run `vledger license install` once.
 
 ### MCP Security Note
 
@@ -1899,12 +1971,14 @@ Contact **pavon@vectorguardlabs.com** at least 30 days before expiry.
 
 ### License Tiers
 
-| Tier | Features | Price |
-|---|---|---|
-| **Free** | Core ledger, single node, 30-day audit export | Free |
-| **Starter** | + PgWire, AgenticAI, 90-day audit export | $499/mo |
-| **Growth** | + Replication, ComplianceReport, AuditExportUnlimited, AgenticAI | $2,499/mo |
-| **Enterprise** | All features + HSM, MultiNode, AgenticAI | From $4,999/mo |
+| Tier | Nodes | Features | Price |
+|---|---|---|---|
+| **Free** | 1 | Core ledger, 30-day audit export | Free |
+| **Growth** | 1 production node + 1 hot standby | Single-node deployment, pgwire, local agentic AI, 100 agent queries/month, WAL replication to one hot standby, compliance evidence tools, unlimited audit export | $2,499/mo |
+| **Enterprise** | Up to 5 production nodes | Multi-node deployment, HSM key management, unlimited agent queries, advanced replication (up to 4 replicas), compliance evidence tools, priority support | $9,999/mo |
+| **Enterprise Plus** | Up to 10 production nodes | Everything in Enterprise, expanded deployment capacity (up to 9 replicas), advanced deployment support, enhanced SLA options | $14,999/mo |
+
+A node is a replication primary or one of its replicas. The primary turns away replicas beyond the tier's limit during the handshake with `replica limit reached`, and the replica keeps retrying with back-off. Priority support, advanced deployment support, and SLA options are part of the commercial agreement and are not enforced by the binary.
 
 ---
 
@@ -1977,9 +2051,10 @@ All security-relevant events recorded:
 | `account_closed` | Every account closure |
 | `key_rotated` | Every key rotation |
 | `replication_event` | Replica connect/disconnect |
-| `four_eyes_submitted` | Four-eyes entry submitted |
-| `four_eyes_approved` | Four-eyes entry approved |
-| `four_eyes_rejected` | Four-eyes entry rejected |
+| `approval_requested` | Entry queued for approval (requester, agent session, required approvals) |
+| `approval_granted` | An approver signed off |
+| `approval_rejected` | A request was rejected; nothing posted |
+| `approved_entry_posted` | An approved entry was committed (requester, agent session, approvers) |
 | `backup_created` | Every backup |
 | `key_rotation_started` | Start of key rotation |
 
@@ -2069,7 +2144,7 @@ vledger self-test-phase3 --data-dir ./vledger-data
 
 ### Phase 4 — Correction Concurrency Tests
 
-Run the targeted concurrency suite for `execute_correction` race conditions and the database-layer constraints:
+Run the targeted concurrency suite for correction idempotency (concurrent posts of the same reversal/correction keys) and the database-layer constraints:
 
 ```bash
 cargo test --package vledger-ledger correction_concurrency
@@ -2966,8 +3041,7 @@ sudo systemctl status vledger
 vledger mcp \
   --bind 127.0.0.1:3000 \
   --data-dir ./demo-data \
-  --server 127.0.0.1:5433 \
-  --username admin
+  --server 127.0.0.1:5433
 ```
 
 **systemd:**
@@ -2990,11 +3064,11 @@ Expected response:
   "ok": true,
   "service": "vledger-mcp",
   "version": "2.2.5",
-  "tools": 15
+  "tools": 21
 }
 ```
 
-Tell the bank: *"VectorLedger now exposes 15 tools over the Model Context Protocol. A local AI model running on this machine can now query, reason about, and audit this ledger data directly — no client data is sent to an outside AI provider."*
+Tell the bank: *"VectorLedger now exposes 21 tools over the Model Context Protocol. A local AI model running on this machine can now query, reason about, and audit this ledger data directly, and prepare entries that your staff approve — no client data is sent to an outside AI provider."*
 
 ---
 

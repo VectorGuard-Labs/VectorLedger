@@ -217,7 +217,7 @@ pub struct AccountSpec {
 }
 
 /// Specification for posting a journal entry.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EntrySpec {
     pub description: String,
     pub debit_account: String,
@@ -228,6 +228,42 @@ pub struct EntrySpec {
     pub external_ref: Option<String>,
     pub idempotency_key: Option<String>,
     pub domain: String,
+    /// JSON metadata stored on the entry and covered by its content hash.
+    #[serde(default)]
+    pub metadata: Option<String>,
+}
+
+/// Result of [`Executor::prepare_entry`](crate::executor::Executor::prepare_entry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreparedEntry {
+    /// True when an account the entry touches requires four-eyes approval.
+    pub four_eyes: bool,
+    /// Sequence of an already-committed entry with the same idempotency key
+    /// and payload, if any.
+    pub already_posted: Option<u64>,
+}
+
+impl LogicalPlan {
+    /// True for plans that only read the ledger. Writes (`PostEntry`,
+    /// `CreateAccount`) and the test-only `TamperEntry` return false.
+    pub fn is_read_only(&self) -> bool {
+        match self {
+            LogicalPlan::ScanEntries { .. }
+            | LogicalPlan::ScanLedgerLines { .. }
+            | LogicalPlan::ScanAccounts { .. }
+            | LogicalPlan::GetBalance { .. }
+            | LogicalPlan::VerifyChain { .. }
+            | LogicalPlan::VerifyEntry { .. }
+            | LogicalPlan::MerkleRoot { .. }
+            | LogicalPlan::Constant { .. }
+            | LogicalPlan::Join(_)
+            | LogicalPlan::Aggregate(_)
+            | LogicalPlan::Window(_) => true,
+            LogicalPlan::PostEntry(_) | LogicalPlan::CreateAccount(_) => false,
+            #[cfg(test)]
+            LogicalPlan::TamperEntry { .. } => false,
+        }
+    }
 }
 
 /// Filter predicates for entry scans (used for both ledger and accounts).
@@ -566,6 +602,7 @@ impl LogicalPlanBuilder {
                     external_ref: get("external_ref").ok(),
                     idempotency_key: get("idempotency_key").ok(),
                     domain: get("domain").unwrap_or_else(|_| "default".into()),
+                    metadata: get("metadata").ok(),
                 }))
             }
             TABLE_ACCOUNTS => {

@@ -16,7 +16,7 @@ chrono           = { workspace = true }
 uuid             = { workspace = true }
 hex              = { workspace = true }
 vledger-audit    = { workspace = true }
+vledger-sql      = { workspace = true }
 
 [dev-dependencies]
 tempfile       = { workspace = true }
-vledger-ledger = { workspace = true }

@@ -32,19 +32,19 @@ Pgwire and MCP listeners stop within five seconds. Replication is initialized
 at service startup and follows the entitlement on the next restart. For
 decommissioning, this is what matters:
 
-| Command | Free | Starter | Growth / Enterprise |
+| Command | Free | Growth | Enterprise / Enterprise Plus |
 |---|---|---|---|
 | `vledger export` (full data export) | yes | yes | yes |
 | `vledger backup`, `backup-verify`, `restore` | yes | yes | yes |
 | `vledger verify`, `reconcile`, `hold list`, `status` | yes | yes | yes |
 | `vledger audit-package`, `audit-proof`, `verify-audit-package` | yes | yes | yes |
-| `vledger audit-export` | last 30 days | last 90 days | unlimited |
-| `vledger compliance-report` | no | no | yes |
+| `vledger audit-export` | last 30 days | unlimited | unlimited |
+| `vledger compliance-report` | no | yes | yes |
 | pgwire listener, MCP server | no | yes | yes |
-| replication (`start-primary`, `start-replica`) | no | no | yes |
-| HSM key sources at `init`, `rotate-keys` | no | no | Enterprise only |
+| replication (`start-primary`, `start-replica`) | no | yes (1 replica) | yes (4 / 9 replicas) |
+| HSM key sources at `init`, `rotate-keys` | no | no | yes |
 
-The `export`, `backup`/`restore`, `verify`/`reconcile`/`hold`/`status`, and `audit-package`/`audit-proof`/`verify-audit-package` rows were run against a Free-tier data directory while this guide was written. The Free-tier `compliance-report` refusal and the `audit-export` 30-day window were also observed. The Starter and Growth/Enterprise cells come from reading the license code and were not tested.
+The `export`, `backup`/`restore`, `verify`/`reconcile`/`hold`/`status`, and `audit-package`/`audit-proof`/`verify-audit-package` rows were run against a Free-tier data directory while this guide was written. The Free-tier `compliance-report` refusal and the `audit-export` 30-day window were also observed. The Growth and Enterprise cells come from reading the license code and were not tested.
 
 The HSM license check applies only to `init` and `rotate-keys`. The offline commands in this guide read the master key through `keys/key_source.json` and do not check the license, so a lapsed Enterprise customer is not locked out of an HSM-backed ledger. That was confirmed from the source code, not against a real HSM.
 
@@ -101,7 +101,7 @@ Stop everything that can write, in this order. Do not use `kill -9`: it can lose
 #    cannot load entries while the ledger is being archived).
 sudo systemctl stop vledger-ingest vledger-mcp vledger-gateway 2>/dev/null || true
 
-# 2. Replication (Growth/Enterprise): stop the replica first, then the primary
+# 2. Replication (Growth and above): stop the replica first, then the primary
 #    (services started with `vledger start-replica` / `vledger start-primary`)
 
 # 3. The server

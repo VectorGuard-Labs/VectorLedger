@@ -11,7 +11,13 @@ Approved models (pull them first with `ollama pull <model>`):
 Prerequisites:
   - Ollama running locally (`ollama serve`)
   - VectorLedger MCP server running (`vledger mcp --bind 127.0.0.1:3000`)
+  - Your own VectorLedger user. The agent logs in as you and acts with your
+    role: set VLEDGER_CLI_USER / VLEDGER_CLI_PASSWORD or answer the prompts.
   - Python 3.10+ (standard library only, no packages to install)
+
+The agent can read the ledger and prepare entries, but it cannot post them.
+Each prepared entry waits until an operator or admin other than you runs
+`vledger approval approve <id>`.
 
 Usage:
   python3 mcp-ollama.py --model qwen3.5:9b "What is the balance of CASH?"
@@ -19,8 +25,11 @@ Usage:
 """
 
 import argparse
+import base64
+import getpass
 import ipaddress
 import json
+import os
 import sys
 import urllib.error
 import urllib.parse
@@ -32,10 +41,16 @@ DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_MCP_URL = "http://127.0.0.1:3000/message"
 MAX_TOOL_ROUNDS = 16
 HTTP_TIMEOUT_SECS = 600
+SESSION_HEADER = "Mcp-Session-Id"
+SESSION_ERROR_CODE = -32001
 
 
 class AgentError(Exception):
     """Raised for configuration, transport, or protocol failures."""
+
+
+class SessionExpired(AgentError):
+    """Raised when the MCP server reports a missing or expired session."""
 
 
 def is_loopback_url(url: str) -> bool:
@@ -51,25 +66,28 @@ def is_loopback_url(url: str) -> bool:
         return False
 
 
-def post_json(url: str, payload: dict) -> dict | None:
-    """POST a JSON payload and return the decoded response (None for HTTP 204)."""
+def post_json(
+    url: str, payload: dict, headers: dict[str, str] | None = None
+) -> tuple[dict | None, dict[str, str]]:
+    """POST a JSON payload; return the decoded body (None for HTTP 204) and headers."""
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **(headers or {})},
         method="POST",
     )
     try:
         with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECS) as response:
             body = response.read()
+            response_headers = dict(response.headers.items())
     except urllib.error.HTTPError as err:
         detail = err.read().decode("utf-8", errors="replace")
         raise AgentError(f"POST {url} returned HTTP {err.code}: {detail}") from err
     except urllib.error.URLError as err:
         raise AgentError(f"Cannot reach {url}: {err.reason}. Is the service running?") from err
     if not body:
-        return None
-    return json.loads(body)
+        return None, response_headers
+    return json.loads(body), response_headers
 
 
 def get_json(url: str) -> dict:
@@ -82,33 +100,84 @@ def get_json(url: str) -> dict:
 
 
 class McpClient:
-    """Minimal JSON-RPC client for the VectorLedger MCP `/message` endpoint."""
+    """Minimal JSON-RPC client for the VectorLedger MCP `/message` endpoint.
 
-    def __init__(self, url: str) -> None:
+    `initialize` opens a session (one Agent Query); the server's
+    `Mcp-Session-Id` header is sent back on every later request.
+    """
+
+    def __init__(self, url: str, username: str, password: str) -> None:
+        if not is_loopback_url(url):
+            raise AgentError(
+                f"MCP URL '{url}' is not a loopback address. Your VectorLedger password is "
+                "sent to the MCP server, so it must run on this machine."
+            )
         self.url = url
         self.next_id = 1
+        self.session_id: str | None = None
+        token = base64.b64encode(f"{username}:{password}".encode()).decode()
+        self.authorization = f"Basic {token}"
 
-    def request(self, method: str, params: dict | None = None) -> dict:
+    def _headers(self) -> dict[str, str]:
+        return {SESSION_HEADER: self.session_id} if self.session_id else {}
+
+    def request(
+        self, method: str, params: dict | None = None, headers: dict[str, str] | None = None
+    ) -> dict:
         """Send a JSON-RPC request and return its `result`, raising on `error`."""
         payload = {"jsonrpc": "2.0", "id": self.next_id, "method": method}
         if params is not None:
             payload["params"] = params
         self.next_id += 1
-        response = post_json(self.url, payload)
+        response, headers = post_json(self.url, payload, {**self._headers(), **(headers or {})})
         if response is None:
             raise AgentError(f"MCP server returned no body for '{method}'")
-        if response.get("error"):
-            raise AgentError(f"MCP '{method}' failed: {response['error'].get('message')}")
+        error = response.get("error")
+        if error:
+            message = f"MCP '{method}' failed: {error.get('message')}"
+            if error.get("code") == SESSION_ERROR_CODE:
+                raise SessionExpired(message)
+            raise AgentError(message)
+        session_id = headers.get(SESSION_HEADER) or headers.get(SESSION_HEADER.lower())
+        if session_id:
+            self.session_id = session_id
         return response["result"]
 
     def notify(self, method: str) -> None:
         """Send a JSON-RPC notification (no response expected)."""
-        post_json(self.url, {"jsonrpc": "2.0", "method": method})
+        post_json(self.url, {"jsonrpc": "2.0", "method": method}, self._headers())
+
+    def initialize(self) -> dict:
+        """Log in and open a new MCP session (one Agent Query)."""
+        self.session_id = None
+        result = self.request(
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "vledger-ollama-agent", "version": "1.0.0"},
+            },
+            {"Authorization": self.authorization},
+        )
+        if not self.session_id:
+            raise AgentError("MCP server did not return an Mcp-Session-Id header")
+        self.notify("notifications/initialized")
+        return result
 
     def call_tool(self, name: str, arguments: dict) -> str:
-        """Call an MCP tool and return its text output, including tool errors."""
+        """Call an MCP tool and return its text output, including tool errors.
+
+        When the session has expired, opens a new one (one more Agent Query)
+        and retries once.
+        """
+        params = {"name": name, "arguments": arguments}
         try:
-            result = self.request("tools/call", {"name": name, "arguments": arguments})
+            try:
+                result = self.request("tools/call", params)
+            except SessionExpired as err:
+                print(f"{err}\nStarting a new MCP session (one Agent Query).", file=sys.stderr)
+                self.initialize()
+                result = self.request("tools/call", params)
         except AgentError as err:
             return f"ERROR: {err}"
         text = "\n".join(
@@ -146,7 +215,7 @@ class OllamaClient:
     def chat(self, messages: list[dict], tools: list[dict]) -> dict:
         """Send the conversation to Ollama and return the assistant message."""
         payload = {"model": self.model, "messages": messages, "tools": tools, "stream": False}
-        response = post_json(f"{self.base_url}/api/chat", payload)
+        response, _ = post_json(f"{self.base_url}/api/chat", payload)
         if response is None or "message" not in response:
             raise AgentError(f"Unexpected Ollama response: {response}")
         return response["message"]
@@ -186,15 +255,7 @@ class LedgerAgent:
     def __init__(self, ollama: OllamaClient, mcp: McpClient) -> None:
         self.ollama = ollama
         self.mcp = mcp
-        init = mcp.request(
-            "initialize",
-            {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "vledger-ollama-agent", "version": "1.0.0"},
-            },
-        )
-        mcp.notify("notifications/initialized")
+        init = mcp.initialize()
         self.tools = to_ollama_tools(mcp.request("tools/list")["tools"])
         self.messages = [{"role": "system", "content": init.get("instructions", "")}]
 
@@ -251,13 +312,23 @@ def interactive(agent: LedgerAgent) -> None:
             print(agent.ask(question))
 
 
+def read_credentials() -> tuple[str, str]:
+    """Return the VectorLedger username and password from the environment or prompts."""
+    username = os.environ.get("VLEDGER_CLI_USER") or input("VectorLedger username: ").strip()
+    password = os.environ.get("VLEDGER_CLI_PASSWORD") or getpass.getpass("Password: ")
+    if not username:
+        raise AgentError("A VectorLedger username is required; the agent acts as you.")
+    return username, password
+
+
 def main() -> int:
     """Entry point."""
     args = build_parser().parse_args()
     try:
         ollama = OllamaClient(args.ollama_url, args.model)
         ollama.ensure_model_installed()
-        agent = LedgerAgent(ollama, McpClient(args.mcp_url))
+        username, password = read_credentials()
+        agent = LedgerAgent(ollama, McpClient(args.mcp_url, username, password))
         if args.prompt:
             print(agent.ask(args.prompt))
         else:

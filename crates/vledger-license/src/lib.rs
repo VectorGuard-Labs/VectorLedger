@@ -28,7 +28,7 @@
 //!   "issued_at":  "2026-08-06",
 //!   "expires_at": "2027-08-06",
 //!   "features":   ["pgwire", "replication", "hsm", "compliance_report",
-//!                  "audit_export_unlimited", "multi_node", "agentic_ai"],
+//!                  "audit_export_unlimited", "agentic_ai"],
 //!   "signature":  "<hex-encoded Ed25519 signature over canonical payload>"
 //! }
 //! ```

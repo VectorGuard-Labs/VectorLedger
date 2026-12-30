@@ -30,7 +30,6 @@ use crate::entry_tools::{
     chain_link_sql, entry_status_sql, render_entry_status, render_verify_entry, sequence_arg,
     verify_entry_sql, Table, VerifyEntryRows,
 };
-use crate::evidence_tools::network_mode_unavailable;
 
 // Maximum response frame size accepted from the vledger server.
 // Matches MAX_LINE_BYTES in vledger-server/src/handler.rs (inbound cap) but
@@ -45,6 +44,21 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 /// Thread-safe: each call acquires the inner mutex for its request/response
 /// round-trip, then releases it.  If the server closes the connection due to
 /// an idle timeout, `execute_sql` automatically reconnects and retries once.
+/// Where a network-mode MCP server reaches `vledger start`.
+#[derive(Debug, Clone)]
+pub struct NetworkTarget {
+    /// `host:port` of the TLS listener.
+    pub addr: String,
+    /// CA certificate for non-loopback servers.
+    pub ca_cert: Option<String>,
+}
+
+struct Login<'a> {
+    username: &'a str,
+    password: &'a str,
+    agent: Option<&'a vledger_foureyes::AgentContext>,
+}
+
 pub struct NetworkConnection {
     inner: Arc<Mutex<ConnectionInner>>,
     /// Stored so we can reconnect transparently on idle timeout.
@@ -52,6 +66,9 @@ pub struct NetworkConnection {
     username: String,
     password: String,
     ca_cert_path: Option<String>,
+    /// Sent with every login so the server treats this connection as an AI
+    /// agent's: reads and prepared entries only.
+    agent: Option<vledger_foureyes::AgentContext>,
 }
 
 struct ConnectionInner {
@@ -63,18 +80,24 @@ struct ConnectionInner {
 impl NetworkConnection {
     /// Connect to a running vledger server, authenticate, and return a handle.
     pub async fn connect(
-        addr: &str,
+        target: &NetworkTarget,
         username: &str,
         password: &str,
-        ca_cert_path: Option<&str>,
+        agent: Option<vledger_foureyes::AgentContext>,
     ) -> Result<Self> {
-        let inner = Self::open_connection(addr, username, password, ca_cert_path).await?;
+        let login = Login {
+            username,
+            password,
+            agent: agent.as_ref(),
+        };
+        let inner = Self::open_connection(&target.addr, &login, target.ca_cert.as_deref()).await?;
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
-            addr: addr.to_string(),
+            addr: target.addr.clone(),
             username: username.to_string(),
             password: password.to_string(),
-            ca_cert_path: ca_cert_path.map(|s| s.to_string()),
+            ca_cert_path: target.ca_cert.clone(),
+            agent,
         })
     }
 
@@ -82,8 +105,7 @@ impl NetworkConnection {
     /// and on automatic reconnect after an idle timeout.
     async fn open_connection(
         addr: &str,
-        username: &str,
-        password: &str,
+        login: &Login<'_>,
         ca_cert_path: Option<&str>,
     ) -> Result<ConnectionInner> {
         use tokio_rustls::rustls::pki_types::ServerName;
@@ -145,9 +167,13 @@ impl NetworkConnection {
         let mut reader = FramedRead::new(read_half, codec);
 
         // Authenticate
-        let auth_req = serde_json::json!({
-            "auth": { "username": username, "password": password }
+        let mut auth = serde_json::json!({
+            "username": login.username, "password": login.password
         });
+        if let Some(agent) = login.agent {
+            auth["agent"] = serde_json::to_value(agent)?;
+        }
+        let auth_req = serde_json::json!({ "auth": auth });
         write_half
             .write_all(format!("{}\n", auth_req).as_bytes())
             .await
@@ -164,7 +190,7 @@ impl NetworkConnection {
 
         if !auth_resp["ok"].as_bool().unwrap_or(false) {
             anyhow::bail!(
-                "MCP→server authentication failed: {}",
+                "Login to the vledger server failed: {}",
                 auth_resp["error"].as_str().unwrap_or("unknown error")
             );
         }
@@ -188,13 +214,30 @@ impl NetworkConnection {
     /// On a broken-pipe / idle-timeout error, automatically reconnects once
     /// and retries before surfacing the error to the caller.
     pub async fn execute_sql(&self, sql: &str) -> Result<Value> {
+        self.send(&|token| serde_json::json!({ "sql": sql, "token": token }))
+            .await
+    }
+
+    /// Send an evidence command (see the server's `EvidenceCommand`).
+    pub async fn execute_evidence(&self, command: &Value) -> Result<Value> {
+        self.send(&|token| serde_json::json!({ "evidence": command, "token": token }))
+            .await
+    }
+
+    /// Send an approval workflow command (see the server's `ApprovalCommand`).
+    pub async fn execute_approval(&self, command: &Value) -> Result<Value> {
+        self.send(&|token| serde_json::json!({ "approval": command, "token": token }))
+            .await
+    }
+
+    async fn send(&self, frame: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value> {
         // First attempt
-        match self.execute_sql_once(sql).await {
+        match self.send_once(frame).await {
             Ok(v) => Ok(v),
             Err(e) => {
                 // Detect connection errors (broken pipe, server closed, EOF)
                 let err_str = e.to_string().to_lowercase();
-                let is_conn_err = err_str.contains("send sql frame")
+                let is_conn_err = err_str.contains("send frame")
                     || err_str.contains("server closed")
                     || err_str.contains("broken pipe")
                     || err_str.contains("connection reset")
@@ -206,18 +249,17 @@ impl NetworkConnection {
 
                 // Connection dropped (likely idle timeout) — reconnect and retry once
                 tracing::warn!("MCP→server connection lost (idle timeout?). Reconnecting…");
-                match Self::open_connection(
-                    &self.addr,
-                    &self.username,
-                    &self.password,
-                    self.ca_cert_path.as_deref(),
-                )
-                .await
+                let login = Login {
+                    username: &self.username,
+                    password: &self.password,
+                    agent: self.agent.as_ref(),
+                };
+                match Self::open_connection(&self.addr, &login, self.ca_cert_path.as_deref()).await
                 {
                     Ok(new_inner) => {
                         *self.inner.lock().await = new_inner;
                         tracing::info!("MCP→server reconnected successfully");
-                        self.execute_sql_once(sql).await
+                        self.send_once(frame).await
                     }
                     Err(reconnect_err) => {
                         anyhow::bail!(
@@ -229,8 +271,8 @@ impl NetworkConnection {
         }
     }
 
-    /// Single attempt to send a SQL frame and read the response.
-    async fn execute_sql_once(&self, sql: &str) -> Result<Value> {
+    /// Single attempt to send a frame and read the response.
+    async fn send_once(&self, frame: &(dyn Fn(&str) -> Value + Sync)) -> Result<Value> {
         let mut guard = self.inner.lock().await;
         let ConnectionInner {
             write_half,
@@ -238,11 +280,11 @@ impl NetworkConnection {
             token,
         } = &mut *guard;
 
-        let req = serde_json::json!({ "sql": sql, "token": token });
+        let req = frame(token);
         write_half
             .write_all(format!("{}\n", req).as_bytes())
             .await
-            .context("Failed to send SQL frame to server")?;
+            .context("Failed to send frame to server")?;
         write_half.flush().await?;
 
         let resp_line: String = reader
@@ -251,9 +293,9 @@ impl NetworkConnection {
             .ok_or_else(|| anyhow::anyhow!("Server closed connection during SQL execution"))?
             .context("Failed to read SQL response (response may exceed 16 MiB frame limit)")?;
 
-        debug!(sql, "SQL response received");
+        debug!("Server response received");
 
-        serde_json::from_str::<Value>(&resp_line).context("Invalid SQL response from server")
+        serde_json::from_str::<Value>(&resp_line).context("Invalid response from server")
     }
 }
 
@@ -451,50 +493,6 @@ pub async fn dispatch_tool_network(
             match conn.execute_sql(sql).await {
                 Ok(resp) => Ok(ok_text(response_to_text(&resp))),
                 Err(e) => Ok(err_text(format!("Query failed: {e}"))),
-            }
-        }
-
-        "post_entry" => {
-            let description = args["description"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("'description' required"))?;
-            let debit_account = args["debit_account"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("'debit_account' required"))?;
-            let credit_account = args["credit_account"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("'credit_account' required"))?;
-            let amount = args["amount"]
-                .as_i64()
-                .ok_or_else(|| anyhow::anyhow!("'amount' required"))?;
-            let currency = args["currency"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("'currency' required"))?;
-            let domain = args["domain"].as_str().unwrap_or("main");
-            let external_ref = args["external_ref"].as_str().unwrap_or("");
-            let metadata = args["metadata"].as_str().unwrap_or("");
-
-            if amount <= 0 {
-                return Ok(err_text("'amount' must be positive integer in minor units"));
-            }
-
-            let sql = if !metadata.is_empty() {
-                format!("INSERT INTO ledger (description, debit_account, credit_account, amount, currency, domain, external_ref, metadata) VALUES ('{}','{}','{}',{},'{}','{}','{}','{}')",
-                    escape(description), escape(debit_account), escape(credit_account),
-                    amount, escape(currency), escape(domain), escape(external_ref), escape(metadata))
-            } else if !external_ref.is_empty() {
-                format!("INSERT INTO ledger (description, debit_account, credit_account, amount, currency, domain, external_ref) VALUES ('{}','{}','{}',{},'{}','{}','{}')",
-                    escape(description), escape(debit_account), escape(credit_account),
-                    amount, escape(currency), escape(domain), escape(external_ref))
-            } else {
-                format!("INSERT INTO ledger (description, debit_account, credit_account, amount, currency, domain) VALUES ('{}','{}','{}',{},'{}','{}')",
-                    escape(description), escape(debit_account), escape(credit_account),
-                    amount, escape(currency), escape(domain))
-            };
-
-            match conn.execute_sql(&sql).await {
-                Ok(resp) => Ok(ok_text(response_to_text(&resp))),
-                Err(e) => Ok(err_text(format!("Failed to post entry: {e}"))),
             }
         }
 
@@ -1141,7 +1139,7 @@ pub async fn dispatch_tool_network(
                     let val = r.get(i).map(|s| s.as_str()).unwrap_or("?");
                     out.push_str(&format!("| {field} | `{val}` |\n"));
                 }
-                out.push_str("\n✓ Confirmed. Use the Account ID above in `post_entry`.\n\n");
+                out.push_str("\n✓ Confirmed. Use the Account ID above in `prepare_entry`.\n\n");
                 out.push_str(
                     "**Confirm with the user** that this is the correct account \
                               before posting.\n",
@@ -1203,10 +1201,8 @@ pub async fn dispatch_tool_network(
                 None => return Ok(err_text(format!("Entry #{sequence} not found"))),
             };
 
-            let entry_id = entry.get(1).cloned().unwrap_or_default();
             let status = entry.get(2).cloned().unwrap_or_default();
             let description = entry.get(3).cloned().unwrap_or_default();
-            let domain = entry.get(4).cloned().unwrap_or_default();
             let content_hash = entry.get(7).cloned().unwrap_or_default();
             let chain_hash = entry.get(8).cloned().unwrap_or_default();
 
@@ -1339,258 +1335,15 @@ pub async fn dispatch_tool_network(
             out.push_str("────────────────────────────────────────────\n\n");
             out.push_str("### ⚠ Awaiting confirmation\n\n");
             out.push_str("**Ask the user:** *\"Shall I proceed with this correction?\"*\n\n");
-            out.push_str("If confirmed, call `execute_correction` with:\n");
-            out.push_str(&format!("```json\n{{\n  \"sequence\": {sequence},\n  \"correct_amount_minor_units\": {correct_amount},\n  \"original_amount_minor_units\": {original_amount},\n  \"debit_account_id\": \"{debit_id}\",\n  \"credit_account_id\": \"{credit_id}\",\n  \"original_description\": \"{description}\",\n  \"original_entry_id\": \"{entry_id}\",\n  \"currency\": \"{currency}\",\n  \"domain\": \"{domain}\"\n}}\n```\n"));
+            out.push_str("If confirmed, call `request_correction` with:\n");
+            out.push_str(&format!(
+                "```json\n{{\n  \"sequence\": {sequence},\n  \"correct_amount_minor_units\": \
+                 {correct_amount},\n  \"reason\": \"<why the original is wrong>\"\n}}\n```\n\n"
+            ));
             out.push_str(
-                "\nDo NOT call `execute_correction` without explicit user confirmation.\n",
+                "This queues the correction for human approval; nothing is posted until an \
+                 approver who is not the requester runs `vledger approval approve <id>`.\n",
             );
-            Ok(ok_text(out))
-        }
-
-        "execute_correction" => {
-            let sequence = args["sequence"]
-                .as_u64()
-                .ok_or_else(|| anyhow::anyhow!("'sequence' required"))?;
-            let correct_amount = args["correct_amount_minor_units"]
-                .as_i64()
-                .ok_or_else(|| anyhow::anyhow!("'correct_amount_minor_units' required"))?;
-            let original_amount = args["original_amount_minor_units"]
-                .as_i64()
-                .ok_or_else(|| anyhow::anyhow!("'original_amount_minor_units' required"))?;
-            let debit_id = args["debit_account_id"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("'debit_account_id' required"))?;
-            let credit_id = args["credit_account_id"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("'credit_account_id' required"))?;
-            let orig_desc = args["original_description"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("'original_description' required"))?;
-            let orig_entry_id = args["original_entry_id"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("'original_entry_id' required"))?;
-            let currency = args["currency"].as_str().unwrap_or("USD");
-            let domain = args["domain"].as_str().unwrap_or("main");
-
-            let fmt = |m: i64| format_amount(m, currency);
-
-            // ── Deterministic external_ref values (stable across retries) ─────
-            //
-            // Both values are derived from orig_entry_id only, so every retry
-            // of this correction produces the same strings.  We use external_ref
-            // (not idempotency_key) for the pre-flight lookup because
-            // WHERE external_ref = '...' is a supported indexed SQL filter.
-            let rev_ext_ref = format!("reversal-of-{orig_entry_id}");
-            let cor_ext_ref = format!("correction-of-{orig_entry_id}");
-
-            // ── Pre-flight: check whether this correction was already applied ──
-            //
-            // Three states:
-            //   (a) Neither exists  → first run, proceed normally.
-            //   (b) Both exist      → already completed; return idempotent reply.
-            //   (c) Only reversal   → crashed between the two writes; skip the
-            //                         reversal INSERT and post only the correction.
-            let rev_check = conn
-                .execute_sql(&format!(
-                    "SELECT sequence FROM ledger WHERE external_ref = '{}' LIMIT 1",
-                    escape(&rev_ext_ref)
-                ))
-                .await
-                .unwrap_or_default_json();
-
-            let cor_check = conn
-                .execute_sql(&format!(
-                    "SELECT sequence FROM ledger WHERE external_ref = '{}' LIMIT 1",
-                    escape(&cor_ext_ref)
-                ))
-                .await
-                .unwrap_or_default_json();
-
-            let existing_rev_seq: Option<String> = rev_check["rows"]
-                .as_array()
-                .and_then(|r| r.first())
-                .and_then(|r| r.as_array())
-                .and_then(|r| r.first())
-                .map(|v| {
-                    v.as_str()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| v.to_string())
-                });
-
-            let existing_cor_seq: Option<String> = cor_check["rows"]
-                .as_array()
-                .and_then(|r| r.first())
-                .and_then(|r| r.as_array())
-                .and_then(|r| r.first())
-                .map(|v| {
-                    v.as_str()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| v.to_string())
-                });
-
-            // Both already posted — return idempotent confirmation, no new writes.
-            if let (Some(ref rev_seq), Some(ref cor_seq)) = (&existing_rev_seq, &existing_cor_seq) {
-                let chain_resp = conn
-                    .execute_sql("SELECT VERIFY_CHAIN()")
-                    .await
-                    .unwrap_or_default_json();
-                let chain_ok = response_to_text(&chain_resp).to_uppercase().contains("OK");
-
-                let mut out = String::new();
-                out.push_str("## Correction Already Applied (Idempotent)\n\n");
-                out.push_str("────────────────────────────────────────────\n\n");
-                out.push_str("This correction was already posted on a prior run. ");
-                out.push_str("No new entries have been written.\n\n");
-                out.push_str(&format!(
-                    "✓ **Reversal** (existing, sequence {rev_seq})  \n"
-                ));
-                out.push_str(&format!(
-                    "  Amount: {} reversed  \n\n",
-                    fmt(original_amount)
-                ));
-                out.push_str(&format!(
-                    "✓ **Correction** (existing, sequence {cor_seq})  \n"
-                ));
-                out.push_str(&format!(
-                    "  Amount: {} (correct amount)  \n\n",
-                    fmt(correct_amount)
-                ));
-                out.push_str("────────────────────────────────────────────\n\n");
-                out.push_str(&format!(
-                    "| Hash chain | {} |\n",
-                    if chain_ok {
-                        "✓ Verified"
-                    } else {
-                        "⚠ Verify manually with VERIFY_CHAIN()"
-                    }
-                ));
-                return Ok(ok_text(out));
-            }
-
-            // ── Post reversal (skip if already posted from a prior partial run) ─
-            let rev_desc = format!("Reversal of #{sequence} — {}", escape(orig_desc));
-            let rev_meta = format!("{{\"reverses\":\"{orig_entry_id}\",\"reason\":\"amount_correction\",\"original_amount\":{original_amount},\"correct_amount\":{correct_amount}}}");
-
-            let rev_seq: String = if let Some(seq) = existing_rev_seq {
-                // Reversal already posted — reuse it, skip the INSERT.
-                seq
-            } else {
-                let rev_sql = format!(
-                    "INSERT INTO ledger \
-                     (description, debit_account, credit_account, amount, currency, domain, \
-                      external_ref, idempotency_key, metadata) \
-                     VALUES ('{}','{}','{}',{},'{}','{}','{}','{}','{}')",
-                    escape(&rev_desc),
-                    escape(credit_id),
-                    escape(debit_id),
-                    original_amount,
-                    escape(currency),
-                    escape(domain),
-                    escape(&rev_ext_ref),
-                    escape(&rev_ext_ref),
-                    escape(&rev_meta)
-                );
-                let rev_resp = conn.execute_sql(&rev_sql).await.unwrap_or_default_json();
-                if !rev_resp["ok"].as_bool().unwrap_or(false) {
-                    return Ok(err_text(format!(
-                        "Failed to post reversal: {}",
-                        rev_resp["error"].as_str().unwrap_or("unknown")
-                    )));
-                }
-                rev_resp["rows"]
-                    .as_array()
-                    .and_then(|r| r.first())
-                    .and_then(|r| r.as_array())
-                    .and_then(|r| r.first())
-                    .map(|v| {
-                        v.as_str()
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| v.to_string())
-                    })
-                    .unwrap_or_else(|| "?".to_string())
-            };
-
-            // ── Post correction ───────────────────────────────────────────────
-            let cor_desc = format!("Correction of #{sequence} — {}", escape(orig_desc));
-            let cor_meta = format!("{{\"corrects\":\"{orig_entry_id}\",\"reason\":\"amount_correction\",\"original_amount\":{original_amount},\"correct_amount\":{correct_amount}}}");
-            let cor_sql = format!(
-                "INSERT INTO ledger \
-                 (description, debit_account, credit_account, amount, currency, domain, \
-                  external_ref, idempotency_key, metadata) \
-                 VALUES ('{}','{}','{}',{},'{}','{}','{}','{}','{}')",
-                escape(&cor_desc),
-                escape(debit_id),
-                escape(credit_id),
-                correct_amount,
-                escape(currency),
-                escape(domain),
-                escape(&cor_ext_ref),
-                escape(&cor_ext_ref),
-                escape(&cor_meta)
-            );
-            let cor_resp = conn.execute_sql(&cor_sql).await.unwrap_or_default_json();
-            if !cor_resp["ok"].as_bool().unwrap_or(false) {
-                return Ok(err_text(format!(
-                    "Reversal posted (sequence {rev_seq}) but correction FAILED: {}\n\
-                     The ledger now has an unmatched reversal. Post the correction manually.",
-                    cor_resp["error"].as_str().unwrap_or("unknown")
-                )));
-            }
-            let cor_seq = cor_resp["rows"]
-                .as_array()
-                .and_then(|r| r.first())
-                .and_then(|r| r.as_array())
-                .and_then(|r| r.first())
-                .map(|v| {
-                    v.as_str()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| v.to_string())
-                })
-                .unwrap_or_else(|| "?".to_string());
-
-            let chain_resp = conn
-                .execute_sql("SELECT VERIFY_CHAIN()")
-                .await
-                .unwrap_or_default_json();
-            let chain_ok = response_to_text(&chain_resp).to_uppercase().contains("OK");
-            let adj = correct_amount - original_amount;
-            let adj_str = if adj >= 0 {
-                format!("+{}", fmt(adj))
-            } else {
-                format!("-{}", fmt(adj.abs()))
-            };
-
-            let mut out = String::new();
-            out.push_str(
-                "## Correction Complete\n\n────────────────────────────────────────────\n\n",
-            );
-            out.push_str(&format!("✓ **Reversal posted** (sequence {rev_seq})  \n"));
-            out.push_str(&format!(
-                "  Amount: {} reversed  \n\n",
-                fmt(original_amount)
-            ));
-            out.push_str(&format!("✓ **Correction posted** (sequence {cor_seq})  \n"));
-            out.push_str(&format!(
-                "  Amount: {} (correct amount)  \n\n",
-                fmt(correct_amount)
-            ));
-            out.push_str("────────────────────────────────────────────\n\n");
-            out.push_str("| Check | Result |\n|---|---|\n");
-            out.push_str("| Double-entry balanced | ✓ Both entries balance |\n");
-            out.push_str(&format!(
-                "| Original entry #{sequence} | ✓ PRESERVED — not modified |\n"
-            ));
-            out.push_str(&format!(
-                "| Hash chain | {} |\n",
-                if chain_ok {
-                    "✓ Extended and verified"
-                } else {
-                    "⚠ Verify manually"
-                }
-            ));
-            out.push_str(&format!("| Net adjustment | {adj_str} |\n\n"));
-            out.push_str(&format!("The ledger now reflects {} for this transaction. The original entry #{sequence} at {} is preserved intact.\n",
-                fmt(correct_amount), fmt(original_amount)));
             Ok(ok_text(out))
         }
 
@@ -1616,7 +1369,7 @@ pub async fn dispatch_tool_network(
         }
 
         "get_inclusion_proof" | "run_compliance_check" | "query_audit_log" => {
-            Ok(network_mode_unavailable(name))
+            crate::evidence_tools::network(name, args, conn).await
         }
 
         other => anyhow::bail!("Unknown tool: {other}"),

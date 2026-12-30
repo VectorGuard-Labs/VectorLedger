@@ -8,13 +8,16 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use vledger_license::{LicenseStore, LicenseTier};
+use vledger_license::{Feature, LicenseStore, LicenseTier};
 
 /// Verify `source` and atomically install it as `<data_dir>/license.json`.
 ///
 /// Returns the verified license that is now active on disk. The running
 /// server's license watcher observes the replacement and applies the new
 /// entitlements without requiring a process restart.
+///
+/// Also writes the signed Agent Query counter: a valid counter for the same
+/// licensee keeps its count, and a missing or invalid one starts at zero.
 pub fn install(source: &Path, data_dir: &Path) -> Result<LicenseStore> {
     if !data_dir.is_dir() {
         anyhow::bail!(
@@ -68,6 +71,14 @@ pub fn install(source: &Path, data_dir: &Path) -> Result<LicenseStore> {
         let _ = dir.sync_all();
     }
 
+    vledger_mcp::prepare_for_install(data_dir, &verified).with_context(|| {
+        format!(
+            "License installed, but the Agent Query counter in '{}' could not be written. \
+             Fix the directory permissions and run `vledger license install` again.",
+            data_dir.display()
+        )
+    })?;
+
     Ok(verified)
 }
 
@@ -81,6 +92,17 @@ pub fn print_installed(license: &LicenseStore, data_dir: &Path) {
     println!("  License    : {}", data_dir.join("license.json").display());
     if license.tier == LicenseTier::Free {
         println!("  Note       : Free tier — paid listeners remain disabled.");
+    }
+    if license.has_feature(&Feature::AgenticAi) {
+        let limit = vledger_mcp::monthly_limit_for_tier(&license.tier);
+        let counter = vledger_mcp::AgentQueryCounter::open(data_dir, license, limit);
+        match (counter.count(), counter.remaining()) {
+            (Some(used), Some(left)) => {
+                println!("  Agent Qs   : {used} used this month, {left} remaining");
+            }
+            (Some(used), None) => println!("  Agent Qs   : {used} used this month (unlimited)"),
+            (None, _) => println!("  Agent Qs   : counter could not be verified"),
+        }
     }
     println!("  Activation : automatic (license watcher)");
     println!("──────────────────────────────────────────────────");

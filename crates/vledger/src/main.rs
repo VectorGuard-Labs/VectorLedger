@@ -11,6 +11,7 @@
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+mod approval_cmd;
 mod audit_package;
 mod backup;
 mod export;
@@ -256,8 +257,10 @@ enum Commands {
     ///
     ///   python3 mcp-ollama.py --model qwen3.5:9b
     ///
-    /// Requires VLEDGER_CLI_USER / VLEDGER_CLI_PASSWORD or --username /
-    /// --password for authentication against the local user store.
+    /// The MCP server holds no credentials: each client logs in as its own
+    /// VectorLedger user on `initialize`, and the agent acts as that user.
+    /// Agents can prepare entries but never post them; approve with
+    /// `vledger approval approve <id>`.
     #[command(name = "mcp")]
     Mcp {
         /// Address for the MCP server to bind on.
@@ -277,14 +280,37 @@ enum Commands {
         /// TLS certificate. Required for non-loopback --server addresses.
         #[arg(long)]
         ca_cert: Option<String>,
-        /// Username to authenticate with the ledger.
+    },
+
+    /// Review, approve, or reject entries waiting for human sign-off.
+    ///
+    /// Entries prepared by an AI agent over MCP, and SQL inserts that touch a
+    /// four-eyes account, are queued instead of posted. An operator or admin
+    /// who is not the requester approves them here; large agent entries and
+    /// four-eyes accounts need two different approvers.
+    ///
+    ///   vledger approval list
+    ///   vledger approval show <ID>
+    ///   vledger approval approve <ID>
+    ///   vledger approval reject <ID> --reason "wrong vendor"
+    #[command(name = "approval")]
+    Approval {
+        #[command(subcommand)]
+        action: approval_cmd::ApprovalAction,
+        /// Username to authenticate with.
         /// Falls back to VLEDGER_CLI_USER environment variable.
         #[arg(short, long)]
         username: Option<String>,
-        /// Password for authentication.
-        /// Falls back to VLEDGER_CLI_PASSWORD environment variable.
+        /// Password (prompted if omitted; falls back to VLEDGER_CLI_PASSWORD).
         #[arg(short, long)]
         password: Option<String>,
+        /// Running server to use (default: auto-detect 127.0.0.1:5433, else
+        /// open the data directory directly).
+        #[arg(long)]
+        server: Option<String>,
+        /// PEM CA certificate for non-loopback --server addresses.
+        #[arg(long)]
+        ca_cert: Option<String>,
     },
 
     /// Ingest banking data from a connector into VectorLedger.
@@ -975,19 +1001,22 @@ async fn main() -> Result<()> {
             bind,
             server,
             ca_cert,
+        } => cmd_mcp(&cli.data_dir, &bind, server.as_deref(), ca_cert.as_deref()).await,
+        Commands::Approval {
+            action,
             username,
             password,
+            server,
+            ca_cert,
         } => {
-            cmd_mcp(
-                &cli.data_dir,
-                &bind,
-                server.as_deref(),
-                ca_cert.as_deref(),
-                username.as_deref(),
-                password.as_deref(),
-            )
-            .await
-        } // Phase 3
+            let conn = approval_cmd::Connection {
+                username: resolve_username(username.as_deref()),
+                password: resolve_password(password.as_deref()),
+                server: server.or_else(detect_local_server),
+                ca_cert: ca_cert.as_deref(),
+            };
+            approval_cmd::run(&cli.data_dir, action, conn).await
+        }
         Commands::Ingest {
             source,
             token,
@@ -1462,6 +1491,7 @@ async fn cmd_start(
     // skipped with a warning rather than aborting `vledger start`.
     let replication_enabled = data_dir.join("replication.json").exists()
         && initial_license.has_feature(&vledger_license::Feature::Replication);
+    let max_replicas = initial_license.tier.max_replicas();
     if data_dir.join("replication.json").exists() && !replication_enabled {
         tracing::warn!(
             tier = %initial_license.tier,
@@ -1813,7 +1843,7 @@ async fn cmd_start(
         if replication_enabled {
             match vledger_replication::ReplicationConfig::load(data_dir) {
                 Ok(cfg) if matches!(cfg.role, vledger_replication::ReplicationRole::Primary) => {
-                    match vledger_replication::WalShipper::new(cfg, data_dir) {
+                    match vledger_replication::WalShipper::new(cfg, data_dir, max_replicas) {
                         Ok(s) => {
                             let s = std::sync::Arc::new(s);
                             if let Err(e) = s.listen_and_accept().await {
@@ -1835,8 +1865,13 @@ async fn cmd_start(
         } else {
             None
         },
-        Some(audit_log),
+        Some(audit_log.clone()),
     )
+    .with_approvals(std::sync::Arc::new(
+        vledger_server::approvals::ApprovalService::open(data_dir, audit_log)
+            .context("Failed to open the approval queue")?,
+    ))
+    .with_data_dir(data_dir.to_path_buf())
     .run(shutdown)
     .await
     .context("Server error")
@@ -2301,7 +2336,7 @@ async fn cmd_sql(
             .require_feature(vledger_license::Feature::AgenticAi)
             .map_err(|_| {
                 anyhow::anyhow!(
-                    "The --ask feature requires a Starter, Growth, or Enterprise license.\n\
+                    "The --ask feature requires a Growth, Enterprise, or Enterprise Plus license.\n\
                  \n\
                  Current tier: {}\n\
                  \n\
@@ -2309,8 +2344,17 @@ async fn cmd_sql(
                     license.tier
                 )
             })?;
+        let mut counter = vledger_mcp::AgentQueryCounter::open(
+            data_dir,
+            &license,
+            vledger_mcp::monthly_limit_for_tier(&license.tier),
+        );
+        counter.check().map_err(|e| anyhow::anyhow!("{e}"))?;
         translated = translate_nl_to_sql(question, model).await?;
         eprintln!("→ SQL: {translated}");
+        ensure_read_only(&translated)?;
+        // Count only a usable translation; a failed or refused one is free.
+        counter.consume().map_err(|e| anyhow::anyhow!("{e}"))?;
         Some(&translated)
     } else {
         query
@@ -2376,7 +2420,7 @@ async fn cmd_sql(
         vledger_ledger::LedgerStore::open(data_dir).context("Failed to open ledger")?;
 
     if let Some(sql) = query {
-        run_sql_authenticated(&mut ledger, sql, &session)?;
+        run_sql_authenticated(&mut ledger, sql, &session, data_dir)?;
     } else {
         println!(
             "VectorLedger SQL REPL — authenticated as {} ({})",
@@ -2401,7 +2445,8 @@ async fn cmd_sql(
                     if trimmed == "exit" || trimmed == "\\q" {
                         break;
                     }
-                    if let Err(e) = run_sql_authenticated(&mut ledger, &trimmed, &session) {
+                    if let Err(e) = run_sql_authenticated(&mut ledger, &trimmed, &session, data_dir)
+                    {
                         eprintln!("Error: {e}");
                     }
                 }
@@ -3365,22 +3410,92 @@ fn prompt_new_password(prompt: &str) -> String {
     }
 }
 
-/// Execute one SQL statement with full privilege enforcement.
+/// Refuse model-generated SQL that would write. `--ask` answers questions;
+/// it never posts entries or creates accounts.
+fn ensure_read_only(sql: &str) -> Result<()> {
+    use vledger_sql::{parser::parse_one, planner::LogicalPlanBuilder};
+    let stmt = parse_one(sql).map_err(|e| anyhow::anyhow!("Generated SQL did not parse: {e}"))?;
+    let plan = LogicalPlanBuilder::plan(stmt).map_err(|e| anyhow::anyhow!("Generated SQL: {e}"))?;
+    if !plan.is_read_only() {
+        anyhow::bail!(
+            "--ask only runs read-only queries, and the model produced a write. \
+             Nothing was executed. Write SQL yourself with `vledger sql -q`."
+        );
+    }
+    Ok(())
+}
+
+/// Queue a direct-mode insert that touched a four-eyes account.
+fn queue_four_eyes_entry(
+    ledger: &mut vledger_ledger::LedgerStore,
+    spec: vledger_sql::planner::EntrySpec,
+    session: &vledger_server::auth::Session,
+    data_dir: &std::path::Path,
+) -> Result<()> {
+    let audit_log = std::sync::Arc::new(
+        vledger_audit::AuditLog::open(data_dir.join("audit").join("audit.log"))
+            .context("Failed to open the audit log")?,
+    );
+    let service = vledger_server::approvals::ApprovalService::open(data_dir, audit_log)?;
+    let actor = vledger_server::approvals::Actor::from_session(session);
+    let key = spec
+        .idempotency_key
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let sub = service.prepare(
+        ledger,
+        &actor,
+        vledger_foureyes::RequestKind::Entry,
+        vec![spec],
+        &key,
+    )?;
+    let id = sub.record.id;
+    println!(
+        "This entry touches a four-eyes account and was not posted.\n\
+         Approval request {id} was created; another operator must run:\n  \
+         vledger approval approve {id}"
+    );
+    Ok(())
+}
+
+/// Execute one SQL statement with full privilege and tenant-scope
+/// enforcement. An insert that touches a four-eyes account is queued for
+/// approval instead of failing, as it is on the server.
 fn run_sql_authenticated(
     ledger: &mut vledger_ledger::LedgerStore,
     sql: &str,
     session: &vledger_server::auth::Session,
+    data_dir: &std::path::Path,
 ) -> Result<()> {
     use vledger_server::auth::check_plan_privilege;
-    use vledger_sql::{executor::Executor, parser::parse_one, planner::LogicalPlanBuilder};
+    use vledger_sql::{
+        executor::Executor,
+        parser::parse_one,
+        planner::{LogicalPlan, LogicalPlanBuilder},
+        AccessScope, SqlError,
+    };
 
     let stmt = parse_one(sql).map_err(|e| anyhow::anyhow!("Parse error: {e}"))?;
     let plan = LogicalPlanBuilder::plan(stmt).map_err(|e| anyhow::anyhow!("Plan error: {e}"))?;
 
     // Enforce RBAC on the resolved LogicalPlan — identical to the network path.
     check_plan_privilege(session, &plan).map_err(|e| anyhow::anyhow!("Permission denied: {e}"))?;
+    let post_spec = match &plan {
+        LogicalPlan::PostEntry(spec) => Some(spec.clone()),
+        _ => None,
+    };
+    let scope = AccessScope::from_option(session.domain_filter.clone());
 
-    match Executor::with_proofs(ledger).execute(plan) {
+    match Executor::with_proofs(ledger)
+        .with_scope(scope)
+        .execute(plan)
+    {
+        Err(SqlError::Ledger(vledger_ledger::LedgerError::FourEyesRequired)) => {
+            let Some(spec) = post_spec else {
+                anyhow::bail!("{}", vledger_ledger::LedgerError::FourEyesRequired);
+            };
+            queue_four_eyes_entry(ledger, spec, session, data_dir)?;
+        }
         Err(e) => eprintln!("Error: {e}"),
         Ok(result) => {
             println!("{}", result.columns.join(" | "));
@@ -3878,9 +3993,9 @@ async fn cmd_audit_export(
 
     // ── License check ─────────────────────────────────────────────────────
     // Audit export date range is gated by tier:
-    //   Free     — last 30 days only
-    //   Starter  — last 90 days only
-    //   Growth / Enterprise — unlimited (requires AuditExportUnlimited feature)
+    //   Free — last 30 days only
+    //   Growth / Enterprise / Enterprise Plus — unlimited (requires
+    //   AuditExportUnlimited feature)
     //
     // The window is enforced by clamping the effective `from` date regardless
     // of what the caller requests. A caller cannot bypass this by omitting
@@ -4065,32 +4180,53 @@ async fn cmd_self_test_phase3() -> Result<()> {
     print!("  [2/7] Four-eyes workflow           ... ");
     {
         use tempfile::TempDir;
-        use vledger_foureyes::FourEyesQueue;
+        use vledger_foureyes::{ApprovalQueue, NewRequest, PostedEntry, RequestKind};
 
         let dir = TempDir::new().unwrap();
-        let queue = FourEyesQueue::open(dir.path()).unwrap();
-
-        let fake_entry = b"fake-journal-entry-payload";
-        let rec = queue.submit(fake_entry, "Sale", "test", "alice").unwrap();
+        let audit = std::sync::Arc::new(
+            vledger_audit::AuditLog::open(dir.path().join("audit.log")).unwrap(),
+        );
+        let queue = ApprovalQueue::open(dir.path().join("foureyes"), audit).unwrap();
+        let request = |key: &str| NewRequest {
+            kind: RequestKind::Entry,
+            requested_by: "alice".into(),
+            agent: None,
+            entries: vec![vledger_sql::planner::EntrySpec {
+                description: "Sale".into(),
+                debit_account: "CASH".into(),
+                credit_account: "REV".into(),
+                amount: 100,
+                currency: "USD".into(),
+                external_ref: None,
+                idempotency_key: None,
+                domain: "test".into(),
+                metadata: None,
+            }],
+            idempotency_key: key.into(),
+            required_approvals: 1,
+            risk: "self-test".into(),
+        };
+        let rec = queue.submit(request("k1")).unwrap().record;
         assert_eq!(queue.list_pending().len(), 1);
 
         // Self-approval must fail
-        assert!(queue.approve(rec.id, "alice", |_| Ok(())).is_err());
+        assert!(queue.approve(rec.id, "alice", |_| Ok(Vec::new())).is_err());
 
         // Bob approves
         let approved = queue
-            .approve(rec.id, "bob", |bytes| {
-                assert_eq!(bytes, fake_entry);
-                Ok(())
+            .approve(rec.id, "bob", |_| {
+                Ok(vec![PostedEntry {
+                    entry_id: uuid::Uuid::nil(),
+                    sequence: 1,
+                    chain_hash: String::new(),
+                }])
             })
             .unwrap();
-        assert_eq!(approved.approver_id.as_deref(), Some("bob"));
+        assert_eq!(approved.approvers(), vec!["bob".to_string()]);
         assert_eq!(queue.list_pending().len(), 0);
 
         // Test rejection path
-        let rec2 = queue
-            .submit(fake_entry, "Transfer", "test", "carol")
-            .unwrap();
+        let rec2 = queue.submit(request("k2")).unwrap().record;
         let rejected = queue
             .reject(rec2.id, "dave", "Insufficient documentation")
             .unwrap();
@@ -4340,7 +4476,8 @@ async fn cmd_start_primary(data_dir: &PathBuf, bind: Option<&str>) -> Result<()>
     }
 
     // ── Start WAL shipper ─────────────────────────────────────────────────
-    let shipper = vledger_replication::WalShipper::new(cfg.clone(), data_dir)
+    let max_replicas = license.tier.max_replicas();
+    let shipper = vledger_replication::WalShipper::new(cfg.clone(), data_dir, max_replicas)
         .context("Failed to initialise WAL shipper")?;
 
     shipper
@@ -6635,8 +6772,6 @@ async fn cmd_mcp(
     bind: &str,
     server: Option<&str>,
     ca_cert: Option<&str>,
-    username: Option<&str>,
-    password: Option<&str>,
 ) -> Result<()> {
     if !data_dir.is_dir() {
         anyhow::bail!(
@@ -6645,15 +6780,6 @@ async fn cmd_mcp(
             data_dir
         );
     }
-
-    let username = username
-        .map(|s| s.to_string())
-        .or_else(|| std::env::var("VLEDGER_CLI_USER").ok())
-        .unwrap_or_else(|| "admin".to_string());
-    let password = password
-        .map(|s| s.to_string())
-        .or_else(|| std::env::var("VLEDGER_CLI_PASSWORD").ok())
-        .unwrap_or_default();
 
     let shutdown = service::shutdown_token("mcp");
     let initial_license = vledger_license::LicenseStore::load_or_free(data_dir);
@@ -6666,8 +6792,6 @@ async fn cmd_mcp(
         data_dir: data_dir.clone(),
         server: server.map(str::to_string),
         ca_cert: ca_cert.map(str::to_string),
-        username,
-        password,
     };
 
     vledger_license::supervise_licensed_service(
@@ -6694,8 +6818,6 @@ struct McpTask {
     data_dir: std::path::PathBuf,
     server: Option<String>,
     ca_cert: Option<String>,
-    username: String,
-    password: String,
 }
 
 impl McpTask {
@@ -6704,33 +6826,18 @@ impl McpTask {
         token: tokio_util::sync::CancellationToken,
         license: vledger_license::LicenseStore,
     ) -> Result<()> {
-        let config = mcp_config(
-            &self.bind,
-            &self.data_dir,
-            &self.username,
-            &self.password,
-            &license,
-        );
+        let config = mcp_config(&self.bind, &self.data_dir, &license);
 
         // Re-evaluate on every supervised start. If the ledger was not yet
         // listening when MCP started, the next attempt after a listener exit
         // switches to network mode instead of fighting over the data lock.
         if let Some(addr) = self.server.clone().or_else(detect_local_server) {
             info!(bind = %self.bind, server = %addr, "Starting MCP in network mode");
-            let conn = vledger_mcp::network::NetworkConnection::connect(
-                &addr,
-                &self.username,
-                &self.password,
-                self.ca_cert.as_deref(),
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "Failed to connect MCP server to vledger at {addr}.\n\
-                     Make sure `vledger start` is running and credentials are correct."
-                )
-            })?;
-            vledger_mcp::McpServer::new_network(config, std::sync::Arc::new(conn))
+            let target = vledger_mcp::network::NetworkTarget {
+                addr,
+                ca_cert: self.ca_cert.clone(),
+            };
+            vledger_mcp::McpServer::new_network(config, target)
                 .run(token)
                 .await
         } else {
@@ -6768,17 +6875,14 @@ fn detect_local_server() -> Option<String> {
 fn mcp_config(
     bind: &str,
     data_dir: &std::path::PathBuf,
-    username: &str,
-    password: &str,
     license: &vledger_license::LicenseStore,
 ) -> vledger_mcp::McpConfig {
     vledger_mcp::McpConfig {
         bind: bind.to_string(),
-        username: username.to_string(),
-        password: password.to_string(),
-        monthly_limit: service::mcp_limit_for_tier(&license.tier),
+        license: license.clone(),
         data_dir: data_dir.clone(),
-        session_timeout_secs: 30 * 60,
+        session_timeout_secs: vledger_mcp::SESSION_IDLE_TIMEOUT_SECS,
+        session_max_age_secs: vledger_mcp::SESSION_MAX_AGE_SECS,
     }
 }
 
@@ -6919,6 +7023,17 @@ mod ask_tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn ask_refuses_generated_writes() {
+        assert!(super::ensure_read_only("SELECT * FROM ledger").is_ok());
+        let err = super::ensure_read_only(
+            "INSERT INTO ledger (description, debit_account, credit_account, amount, currency) \
+             VALUES ('x', 'A', 'B', 1, 'USD')",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("read-only"), "{err}");
     }
 
     #[tokio::test]

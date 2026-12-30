@@ -90,7 +90,7 @@ We use [CVSS v3.1](https://www.first.org/cvss/v3.1/specification-document) for s
 - Official client SDKs (`clients/python`, `clients/typescript`, `clients/go`)
 - The WAL, crypto, ledger, server, pgwire, replication, and HSM subsystems
 - The MCP server (`crates/vledger-mcp`, `vledger mcp` subcommand)
-- All 15 MCP tools, including the 5 financial reasoning tools (`explain_balance`, `reconcile_account`, `find_policy_violations`, `summarize_period`, `audit_report`), the identity enforcement tool (`resolve_account`), and the correction workflow tools (`propose_correction`, `execute_correction`)
+- All 21 MCP tools, including the 5 financial reasoning tools (`explain_balance`, `reconcile_account`, `find_policy_violations`, `summarize_period`, `audit_report`), the entry evidence tools (`verify_entry`, `get_entry_status`, `get_inclusion_proof`), the compliance and audit tools (`run_compliance_check`, `query_audit_log`), the identity enforcement tool (`resolve_account`), the entry request tools (`prepare_entry`, `request_correction`, `get_approval_status`), and `propose_correction`
 - Authentication and authorization logic
 - Cryptographic implementation correctness (key derivation, encryption, signing, hash chains)
 - The four-eyes dual-control approval workflow
@@ -178,7 +178,7 @@ chain_hash   = BLAKE3(prev_chain_hash || content_hash)
 
 Every event is fsync'd before returning. The audit chain is independent of the ledger chain — compromising one does not compromise the other.
 
-Events recorded: `ServerStarted`, `AuthEvent` (every login attempt — success and failure), `QueryExecuted`, `EntryPosted`, `AccountCreated`, `AccountClosed`, `KeyRotated`, `ReplicationEvent`, `FourEyesSubmitted`, `FourEyesApproved`, `FourEyesRejected`, `BackupCreated`, `KeyRotationStarted`.
+Events recorded: `ServerStarted`, `AuthEvent` (every login attempt — success and failure), `QueryExecuted`, `EntryPosted`, `AccountCreated`, `AccountClosed`, `KeyRotated`, `ReplicationEvent`, `ApprovalRequested`, `ApprovalGranted`, `ApprovalRejected`, `ApprovedEntryPosted`, `BackupCreated`, `KeyRotationStarted`.
 
 ---
 
@@ -261,7 +261,7 @@ Compromising one derived key does not expose the master key or any other derived
 - Existing ciphertext remains decryptable with the archived key version
 - New writes use the new key immediately after rotation
 - Every rotation event is recorded in the WORM audit log (`KeyRotated`, `KeyRotationStarted`)
-- Requires Enterprise tier (HSM license feature)
+- Requires Enterprise or Enterprise Plus tier (HSM license feature)
 
 ### Backup Encryption Key
 
@@ -286,7 +286,7 @@ Private key material is **excluded** from backups. Audit packages are signed wit
 
 ## 9. HSM Support
 
-HSM support is an Enterprise tier feature. VectorLedger supports two deployment models:
+HSM support is an Enterprise and Enterprise Plus feature. VectorLedger supports two deployment models:
 
 ### Model 1 — Local PyHSM (Development and Single-Server Production)
 
@@ -344,24 +344,23 @@ The 32-byte master key is wrapped in `zeroize::Zeroizing` — cleared from memor
 
 ---
 
-## 11. Four-Eyes Approval Workflow
+## 11. Approval Workflow (Agent Entries and Four-Eyes)
 
-For accounts with `require_four_eyes = true`, every entry goes through mandatory dual-control:
+Entries are queued for human approval instead of posted when an AI agent prepares them (MCP `prepare_entry` / `request_correction`) or when a person's SQL insert touches an account with `require_four_eyes = true`.
 
-1. **Submit:** A principal calls `post_entry`, which routes to `FourEyesQueue::submit(...)`. Returns an `ApprovalRecord` with a UUID `approval_id` and sets entry status to `PendingApproval`. The entry is **not posted** to the ledger.
+1. **Prepare:** `ApprovalService::prepare` checks that the requester's role can post, validates every entry with `LedgerStore::validate_entry` (the same checks `post_entry` runs, without committing), assigns each entry the idempotency key `<request key>#<n>`, and calls `ApprovalQueue::submit`. Resubmitting a key that is pending or approved returns the existing request; reusing it for different entries is an error.
+2. **Approve:** `vledger approval approve <id>` by an operator or admin. The requester cannot approve or reject (compared case-insensitively, ignoring whitespace), each approver can sign once, and agent connections are refused. The number of approvers comes from `approval_policy.json`: agent entries need one, or two when the largest entry is at or above the currency's threshold or touches a four-eyes account; a person's four-eyes insert needs one other person. The last approval posts every entry through `Executor::post_approved` with `approved_by` set, and the ledger re-validates at that moment.
+3. **Reject:** an operator or admin other than the requester, with a reason. Nothing is posted.
 
-2. **Approve:** A second, **different** principal calls `FourEyesQueue::approve(approval_id, approver_id, post_fn)`.
-   - Self-approval returns `FourEyesError::SelfApproval` — structurally prevented.
-   - `post_fn` (which is `LedgerStore::post_entry`) is called with the original entry bytes.
-   - All state changes are fsynced before returning.
+**Crash safety:** `approve()` returns an already-approved record without posting again, and a retry after a partial post is absorbed by the per-entry idempotency keys. A concurrent second decision on the same request gets `ApprovalInProgress`.
 
-3. **Reject:** Any principal may call `FourEyesQueue::reject(approval_id, approver_id, reason)` — entry is NOT posted.
+**Persistence:** JSONL files at `vledger-data/foureyes/`, created at mode 0o600: `pending.jsonl` (rewritten atomically via `pending.jsonl.tmp`), `approved.jsonl`, `rejected.jsonl`.
 
-**Idempotency guard:** `approve()` checks `approved.jsonl` before calling `post_fn`, making crash recovery safe against double-posting.
+**Audit events:** `ApprovalRequested` (requester, agent session and client name, entry count, amount, required approvals, reason, idempotency key), `ApprovalGranted`, `ApprovalRejected`, and `ApprovedEntryPosted` (entry, requester, agent session, approvers). Each is written before the state change it records; if the write fails, the change is refused.
 
-**Persistence:** JSONL files at `vledger-data/foureyes/` (mode 0o600, enforced at creation time since v1.5.7): `pending.jsonl`, `approved.jsonl`, `rejected.jsonl`. Atomic rename of `pending.jsonl.tmp` → `pending.jsonl` is used when removing an approved/rejected record from the pending set; the temp file is also created at mode 0o600 before any data is written.
+**Corrections:** a correction request carries the original entry's ID and a mandatory reason. On approval the original must still pass `verify_hashes()` and still be `Posted`; the reversal is written with `LedgerStore::reverse_with` (linked reversal plus `ReversalEvent` in one WAL transaction) and the corrected entry with `post_approved`. Both record `approved_by` and `metadata.correction`. A retry after a crash between the two reuses the reversal whose metadata carries the same approval ID; a reversal made by anything else fails the approval.
 
-**Audit events:** `FourEyesSubmitted`, `FourEyesApproved`, `FourEyesRejected` are written to the WORM audit log on every state change.
+**Limits:** pgwire inserts that touch a four-eyes account still fail with `FourEyesRequired` instead of being queued. There is no SQL or CLI command to set `require_four_eyes` on an account.
 
 **PCI-DSS mapping:** Four-eyes enforcement is evaluated as PCI-DSS v4 Req 7.1 (dual-control) in the compliance report.
 
@@ -394,7 +393,7 @@ vledger audit-export \
 vledger audit-export --format csv --output audit.csv
 ```
 
-Export range limits by tier: Free (30 days), Starter (90 days), Growth/Enterprise (unlimited).
+Export range limits by tier: Free (30 days), Growth / Enterprise / Enterprise Plus (unlimited).
 
 ### Cryptographic Audit Packages
 
@@ -505,7 +504,7 @@ vledger start --tls-cert-path /etc/vledger/server.crt \
 
 Self-signed certificates are accepted for loopback connections only. Non-loopback clients must pass `--ca-cert <PATH>`.
 
-### PostgreSQL Wire Protocol (Port 5432, Starter+)
+### PostgreSQL Wire Protocol (Port 5432, Growth+)
 
 SSL negotiation → mandatory TLS 1.3 upgrade. Plain-text connections are rejected. Authentication is cleartext password **inside** TLS, verified against Argon2id hashes in the `UserStore`.
 
@@ -561,7 +560,7 @@ Four roles:
 
 RBAC is enforced on the resolved **logical query plan** — not the raw SQL text string. This makes the authorization check immune to comment injection, whitespace manipulation, or other SQL text bypass techniques.
 
-The `readonly` role cannot call `post_entry`, `execute_correction`, `MERKLE_ROOT()`, or `VERIFY_CHAIN()` via any path including MCP tools.
+The `readonly` role cannot post or prepare entries, approve requests, or call `MERKLE_ROOT()` or `VERIFY_CHAIN()` via any path including MCP tools.
 
 The browser gateway reuses these same plan-level checks. Its investigation endpoint calls `VERIFY_ENTRY`, `VERIFY_CHAIN`, and `MERKLE_ROOT`, so an `auditor`, `operator`, or `admin` account is required for a complete investigation. A `readonly` account can read entries and lines but receives authorization errors for the verification functions; the UI leaves the affected evidence empty and R1 stops rather than treating the missing check as a pass. The gateway never downgrades to a shared privileged account.
 
@@ -598,10 +597,15 @@ A privileged attacker **cannot** silently modify historical data without leaving
 
 ### MCP and AI Agent Security
 
-- All 15 MCP tools execute through the same `parse → plan → privilege-check → execute` pipeline as direct SQL. No tool bypasses RBAC.
+- All 21 MCP tools execute through the same `parse → plan → privilege-check → execute` pipeline as direct SQL, as the person who logged in on `initialize` (`Authorization: Basic`). The MCP server holds no credentials of its own.
+- Agents cannot post. There is no MCP tool that writes to the ledger: `prepare_entry` and `request_correction` only queue entries, and a person who is not the requester approves them with `vledger approval approve`. MCP SQL is read-only in both modes, the server refuses SQL writes and approval decisions from connections that log in with an agent context, and SQL generated by `vledger sql --ask` must be read-only.
+- Corrections are separated into three steps that never merge: `propose_correction` (agent, read-only), `request_correction` (agent, queues only), and `vledger approval approve` (a different person). `request_correction` takes only a sequence number, corrected amount, and a mandatory reason; the accounts and original amount come from the ledger, not from the model.
+- An approved correction appends a linked reversal (`reverses_entry_id`, derived `Reversed` status) and a corrected entry; the original is never rewritten or deleted, and no SQL statement or tool can update or delete an entry. Approval re-verifies the original's hashes and status, both new entries record the reason, requester, agent session, and approvers in hash-protected metadata, and the audit log records each entry's chain hash.
+- In network mode the MCP server never opens the data directory. Every tool, including inclusion proofs, compliance checks, and audit-log reads, is executed by the ledger server (`vledger_server::evidence`, served over the TLS `evidence` command) with the server's own license and data, as the logged-in user. Audit-log and compliance evidence require an unrestricted admin or auditor; inclusion proofs follow the caller's tenant scope. Direct mode calls the same functions.
 - `AGENT_SYSTEM_PROMPT` is a static string constant with no secrets. It is safe to return in the `initialize` response.
 - `--ask` sends only the user's question text and the static schema context, and only to the local Ollama server at `http://127.0.0.1:11434/v1`. The endpoint is hard-coded, the HTTP client ignores proxy environment variables and refuses redirects, and only `qwen3.5:9b`, `granite4.2:8b`, `gemma4:e4b`, and `gpt-oss:20b` are accepted. No ledger data, credentials, or key material is included.
-- The Agent Query counter (`mcp_queries.json`) is a commercial metering mechanism, not a security control. A user with write access to the data directory could reset it.
+- The Agent Query counter (`mcp_queries.json`) is a commercial metering mechanism, not a security control. It carries a BLAKE3 keyed MAC bound to the licensee, so an edited or deleted file blocks metered queries until `vledger license install` writes a new counter. The key is derived from a constant in the binary: someone who extracts it can forge a counter, and re-running `vledger license install` after deleting the file starts a new count.
+- `tools/call` requires the per-client `Mcp-Session-Id` from `initialize`. Sessions end after 30 minutes idle or 2 hours total.
 
 ---
 
@@ -966,7 +970,7 @@ The following are **by design** and are **not** security vulnerabilities:
 
 - **Ledger-computed Merkle results are not independent proof.** The gateway compares the entry proof with `MERKLE_ROOT(seq, seq)` from the same ledger process. This detects internal inconsistency but does not replace an offline `audit-package` verified against a trusted public key.
 
-- **The Agent Query counter** (`mcp_queries.json`) is a commercial metering mechanism, not a security boundary. A user with write access to the data directory can reset it.
+- **The Agent Query counter** (`mcp_queries.json`) is a commercial metering mechanism, not a security boundary. Its signature stops editing, but the key is in the binary, deleting the file and re-running `vledger license install` starts a new count, and moving the system clock into a later month starts a fresh month. Agents can also query the ledger over pgwire without the MCP server; those queries are not metered.
 
 - **`resolve_account`** enforces semantic correctness (right account → right person) but cannot substitute for organizational authorization policies outside the ledger engine.
 

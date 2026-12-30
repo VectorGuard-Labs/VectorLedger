@@ -119,45 +119,6 @@ fn mcp_tools_only_expose_the_callers_tenant() {
 }
 
 #[test]
-fn mcp_post_entry_cannot_write_to_another_tenant() {
-    let (dir, ledger) = setup();
-    let alice = session("alice", Some("tenant-a"));
-
-    let result = dispatch_tool(
-        "post_entry",
-        &json!({
-            "description": "cross tenant write",
-            "debit_account": "A_DR",
-            "credit_account": "A_CR",
-            "amount": 100,
-            "currency": "USD",
-            "domain": "tenant-b",
-        }),
-        &ledger,
-        &alice,
-        dir.path(),
-    )
-    .unwrap();
-
-    assert_eq!(
-        result["isError"],
-        Value::Bool(true),
-        "cross-tenant MCP write must fail: {}",
-        text(&result)
-    );
-
-    // The rejected write must not have created a tenant-b entry.
-    let bob = session("bob", Some("tenant-b"));
-    let result = query(&dir, &ledger, &bob, "SELECT COUNT(*) FROM ledger");
-    assert!(
-        text(&result).contains('1'),
-        "tenant-b must still have exactly its seeded entry: {}",
-        text(&result)
-    );
-}
-
-/// Entry 1 belongs to tenant-a and entry 2 to tenant-b (see `setup`).
-#[test]
 fn single_entry_tools_hide_other_tenants_entries() {
     let (dir, ledger) = setup();
     let alice = session("alice", Some("tenant-a"));

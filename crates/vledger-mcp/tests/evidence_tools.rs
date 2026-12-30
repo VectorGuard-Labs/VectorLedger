@@ -479,7 +479,7 @@ fn audit_log_rejects_bad_arguments_and_unprivileged_roles() {
 fn new_tools_are_advertised_with_required_fields() {
     let tools = vledger_mcp::tool_list();
     let tools = tools["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 20, "expected 20 tools");
+    assert_eq!(tools.len(), 21, "expected 21 tools");
     for (name, required) in [
         ("verify_entry", vec!["sequence"]),
         ("get_entry_status", vec!["sequence"]),
@@ -488,6 +488,11 @@ fn new_tools_are_advertised_with_required_fields() {
             vec!["sequence", "from_seq", "to_seq"],
         ),
         ("run_compliance_check", vec!["standard"]),
+        ("get_approval_status", vec!["id"]),
+        (
+            "request_correction",
+            vec!["sequence", "correct_amount_minor_units", "reason"],
+        ),
     ] {
         let tool = tools
             .iter()

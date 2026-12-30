@@ -2931,7 +2931,7 @@ dependencies = [
  "tracing",
  "uuid",
  "vledger-audit",
- "vledger-ledger",
+ "vledger-sql",
 ]
 
 [[package]]
@@ -3051,10 +3051,15 @@ dependencies = [
  "anyhow",
  "async-stream",
  "axum",
+ "base64 0.22.1",
+ "blake3",
  "chrono",
  "clap",
  "futures",
  "hex",
+ "rcgen",
+ "reqwest",
+ "rustls",
  "rustls-pemfile",
  "serde",
  "serde_json",
@@ -3062,6 +3067,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
@@ -3069,10 +3075,12 @@ dependencies = [
  "vledger-audit",
  "vledger-compliance",
  "vledger-crypto",
+ "vledger-foureyes",
  "vledger-ledger",
  "vledger-license",
  "vledger-server",
  "vledger-sql",
+ "vledger-wal",
 ]
 
 [[package]]
@@ -3195,8 +3203,11 @@ dependencies = [
  "tracing",
  "uuid",
  "vledger-audit",
+ "vledger-compliance",
  "vledger-crypto",
+ "vledger-foureyes",
  "vledger-ledger",
+ "vledger-license",
  "vledger-pages",
  "vledger-replication",
  "vledger-secrets",

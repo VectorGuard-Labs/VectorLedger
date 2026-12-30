@@ -42,7 +42,7 @@ pub struct LicenseFile {
     pub licensee: String,
     /// Contact email for the license.
     pub email: String,
-    /// License tier: free, starter, growth, enterprise.
+    /// License tier: free, growth, enterprise, enterprise_plus.
     pub tier: String,
     /// ISO 8601 date when the license was issued (YYYY-MM-DD).
     pub issued_at: String,
@@ -188,6 +188,12 @@ impl LicenseStore {
             .verify(&payload, &signature)
             .map_err(|_| LicenseError::InvalidSignature)?;
 
+        Self::from_verified_file(file)
+    }
+
+    /// Build the active license from a file whose signature has already been
+    /// verified: check expiry and parse the tier, dates, and features.
+    pub(crate) fn from_verified_file(file: LicenseFile) -> Result<Self, LicenseError> {
         // ── Expiry check ──────────────────────────────────────────────────
         let expires = NaiveDate::parse_from_str(&file.expires_at, "%Y-%m-%d").map_err(|_| {
             LicenseError::MalformedField {
@@ -207,12 +213,9 @@ impl LicenseStore {
             }
         })?;
 
-        let tier: LicenseTier = file
-            .tier
-            .parse()
-            .map_err(|_| LicenseError::MalformedField {
-                field: "tier".into(),
-            })?;
+        let tier: LicenseTier = file.tier.parse().map_err(|_| LicenseError::UnknownTier {
+            tier: file.tier.clone(),
+        })?;
 
         let features: Vec<Feature> = file
             .features
@@ -273,14 +276,12 @@ impl LicenseStore {
     /// How many days back this license may read the audit log.
     ///
     /// Returns `None` when the license grants `AuditExportUnlimited`.
-    /// Otherwise Starter may read 90 days and every other tier 30 days.
+    /// Otherwise the window is 30 days.
     pub fn audit_lookback_days(&self) -> Option<i64> {
         if self.has_feature(&Feature::AuditExportUnlimited) {
-            return None;
-        }
-        match self.tier {
-            LicenseTier::Starter => Some(90),
-            LicenseTier::Free | LicenseTier::Growth | LicenseTier::Enterprise => Some(30),
+            None
+        } else {
+            Some(30)
         }
     }
 

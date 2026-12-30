@@ -50,8 +50,29 @@ type TlsServerStream = tokio_rustls::server::TlsStream<TcpStream>;
 pub struct WalShipper {
     config: ReplicationConfig,
     secret: [u8; 32],
+    max_replicas: usize,
     replicas: Arc<Mutex<Vec<ReplicaConn>>>,
     next_lsn: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Settings each replica handshake needs.
+#[derive(Clone, Copy)]
+struct HandshakeConfig {
+    secret: [u8; 32],
+    timeout_ms: u64,
+    max_replicas: usize,
+}
+
+/// Returns true when a primary already holds its licensed number of replicas.
+fn at_replica_capacity(connected: usize, max_replicas: usize) -> bool {
+    connected >= max_replicas
+}
+
+fn replica_limit_message(max_replicas: usize) -> String {
+    format!(
+        "replica limit reached: this license allows {max_replicas} replica(s). \
+         Upgrade the primary's license or disconnect another replica"
+    )
 }
 
 struct ReplicaConn {
@@ -63,9 +84,13 @@ struct ReplicaConn {
 impl WalShipper {
     /// Create a new `WalShipper`.  Loads (or generates) the HMAC secret from
     /// `data_dir`.
+    ///
+    /// `max_replicas` is the licensed replica cap: authenticated replicas
+    /// beyond it are rejected with an `AuthResult` explaining the limit.
     pub fn new(
         config: ReplicationConfig,
         data_dir: &std::path::Path,
+        max_replicas: usize,
     ) -> Result<Self, ReplicationError> {
         let secret_path = config
             .secret_path
@@ -78,6 +103,7 @@ impl WalShipper {
         Ok(Self {
             config,
             secret,
+            max_replicas,
             replicas: Arc::new(Mutex::new(Vec::new())),
             next_lsn: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         })
@@ -88,8 +114,11 @@ impl WalShipper {
     pub async fn listen_and_accept(&self) -> Result<(), ReplicationError> {
         let addr = self.config.replication_addr.clone();
         let replicas = self.replicas.clone();
-        let secret = self.secret;
-        let hs_ms = self.config.ack_timeout_ms;
+        let handshake = HandshakeConfig {
+            secret: self.secret,
+            timeout_ms: self.config.ack_timeout_ms,
+            max_replicas: self.max_replicas,
+        };
         let tls_cfg = self.config.tls.clone();
 
         let listener = TcpListener::bind(&addr).await?;
@@ -101,17 +130,18 @@ impl WalShipper {
                 addr   = %addr,
                 tls    = true,
                 mtls   = mtls,
+                max_replicas = self.max_replicas,
                 "WAL shipper listening (TLS{} + HMAC auth)",
                 if mtls { " + mTLS" } else { "" }
             );
             tokio::spawn(async move {
-                Self::accept_loop_tls(listener, acceptor, replicas, secret, hs_ms).await;
+                Self::accept_loop_tls(listener, acceptor, replicas, handshake).await;
             });
         } else {
             // Plain TCP — dev/test only
             warn!("WAL shipper: TLS disabled. Do not use in production.");
             tokio::spawn(async move {
-                Self::accept_loop_plain(listener, replicas, secret, hs_ms).await;
+                Self::accept_loop_plain(listener, replicas, handshake).await;
             });
         }
 
@@ -122,8 +152,7 @@ impl WalShipper {
         listener: TcpListener,
         acceptor: TlsAcceptor,
         replicas: Arc<Mutex<Vec<ReplicaConn>>>,
-        secret: [u8; 32],
-        hs_ms: u64,
+        handshake: HandshakeConfig,
     ) {
         loop {
             match listener.accept().await {
@@ -134,13 +163,12 @@ impl WalShipper {
                         match acceptor.accept(stream).await {
                             Err(e) => warn!(%peer, "TLS handshake failed: {e}"),
                             Ok(tls_stream) => {
-                                match authenticate_replica_tls(tls_stream, peer, &secret, hs_ms)
-                                    .await
-                                {
-                                    Ok(conn) => {
-                                        info!(%peer, "Replica authenticated (TLS)");
-                                        replicas.lock().await.push(conn);
-                                    }
+                                let auth = authenticate_replica_tls(
+                                    tls_stream, peer, handshake, &replicas,
+                                )
+                                .await;
+                                match auth {
+                                    Ok(conn) => admit_replica(&replicas, conn, handshake).await,
                                     Err(e) => warn!(%peer, "Replica auth failed: {e}"),
                                 }
                             }
@@ -156,8 +184,7 @@ impl WalShipper {
     async fn accept_loop_plain(
         listener: TcpListener,
         replicas: Arc<Mutex<Vec<ReplicaConn>>>,
-        secret: [u8; 32],
-        hs_ms: u64,
+        handshake: HandshakeConfig,
     ) {
         // Wrap the plain TCP stream in a "null" TLS layer using rcgen so the
         // rest of the code is type-uniform. In practice dev mode won't reach
@@ -178,7 +205,7 @@ impl WalShipper {
                 return;
             }
         };
-        Self::accept_loop_tls(listener, acceptor, replicas, secret, hs_ms).await;
+        Self::accept_loop_tls(listener, acceptor, replicas, handshake).await;
     }
 
     // ── WAL shipping ──────────────────────────────────────────────────────
@@ -290,15 +317,37 @@ impl WalShipper {
     }
 }
 
+/// Add an authenticated replica unless the cap filled up while it was
+/// handshaking; `authenticate_replica_tls` already rejected it with a message
+/// in the common case, so this only closes the race between two handshakes.
+async fn admit_replica(
+    replicas: &Mutex<Vec<ReplicaConn>>,
+    conn: ReplicaConn,
+    handshake: HandshakeConfig,
+) {
+    let mut replicas = replicas.lock().await;
+    if at_replica_capacity(replicas.len(), handshake.max_replicas) {
+        warn!(
+            peer = %conn.peer,
+            max_replicas = handshake.max_replicas,
+            "Replica dropped: licensed replica limit reached"
+        );
+        return;
+    }
+    info!(peer = %conn.peer, "Replica authenticated (TLS)");
+    replicas.push(conn);
+}
+
 // ── HMAC handshake over TLS (Fix #9 inside Task #1) ──────────────────────────
 
 async fn authenticate_replica_tls(
     tls_stream: TlsServerStream,
     peer: std::net::SocketAddr,
-    secret: &[u8; 32],
-    hs_ms: u64,
+    handshake: HandshakeConfig,
+    replicas: &Mutex<Vec<ReplicaConn>>,
 ) -> Result<ReplicaConn, ReplicationError> {
-    let timeout_dur = Duration::from_millis(hs_ms);
+    let secret = &handshake.secret;
+    let timeout_dur = Duration::from_millis(handshake.timeout_ms);
     let (r, mut w) = tokio::io::split(tls_stream);
     let mut reader = BufReader::new(r);
 
@@ -353,7 +402,23 @@ async fn authenticate_replica_tls(
         )));
     }
 
-    // 4. Confirm.
+    // 4. Enforce the licensed replica cap before confirming.
+    let connected = replicas.lock().await.len();
+    if at_replica_capacity(connected, handshake.max_replicas) {
+        let message = replica_limit_message(handshake.max_replicas);
+        let reject = AuthResult {
+            ok: false,
+            error: Some(message.clone()),
+        };
+        if let Ok(wire) = encode_handshake(&reject) {
+            let _ = timeout(timeout_dur, w.write_all(&wire)).await;
+            let _ = w.flush().await;
+        }
+        warn!(%peer, connected, max_replicas = handshake.max_replicas, "Replica rejected: limit");
+        return Err(ReplicationError::AuthFailed(message));
+    }
+
+    // 5. Confirm.
     let ok = AuthResult {
         ok: true,
         error: None,
@@ -370,4 +435,32 @@ async fn authenticate_replica_tls(
         reader,
         peer,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replica_capacity_is_reached_at_the_licensed_cap() {
+        assert!(!at_replica_capacity(0, 1));
+        assert!(at_replica_capacity(1, 1));
+        assert!(!at_replica_capacity(3, 4));
+        assert!(at_replica_capacity(4, 4));
+        assert!(
+            at_replica_capacity(5, 4),
+            "over-cap state must still count as full"
+        );
+    }
+
+    #[test]
+    fn a_zero_cap_admits_no_replicas() {
+        assert!(at_replica_capacity(0, 0));
+    }
+
+    #[test]
+    fn the_limit_message_names_the_cap() {
+        let message = replica_limit_message(4);
+        assert!(message.contains("4 replica(s)"), "{message}");
+    }
 }

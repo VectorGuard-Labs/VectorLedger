@@ -507,6 +507,7 @@ mod tests {
             external_ref: None,
             idempotency_key: None,
             domain: "main".into(),
+            metadata: None,
         });
         let result = ReadExecutor::new(&store).execute(plan);
         assert!(result.is_err(), "ReadExecutor must reject write plans");

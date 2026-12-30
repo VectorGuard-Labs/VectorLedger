@@ -1,7 +1,7 @@
 //! Tool dispatch for the VectorLedger MCP server.
 //!
 //! ## Low-level tools (direct SQL wrappers)
-//! `query_ledger`, `post_entry`, `get_balance`, `list_accounts`,
+//! `query_ledger`, `get_balance`, `list_accounts`,
 //! `query_ledger_lines`, `verify_chain`, `merkle_root`
 //!
 //! ## High-order financial reasoning tools
@@ -26,9 +26,7 @@ use crate::entry_tools::{
     chain_link_sql, entry_status_sql, render_entry_status, render_verify_entry, sequence_arg,
     verify_entry_sql, Table, VerifyEntryRows,
 };
-use crate::evidence_tools::{
-    tool_get_inclusion_proof, tool_query_audit_log, tool_run_compliance_check,
-};
+use crate::evidence_tools;
 use vledger_ledger::LedgerStore;
 use vledger_server::auth::{check_plan_privilege, Session};
 use vledger_sql::{
@@ -55,7 +53,6 @@ pub fn dispatch_tool(
     match name {
         // Low-level tools
         "query_ledger" => tool_query_ledger(args, ledger, session),
-        "post_entry" => tool_post_entry(args, ledger, session),
         "get_balance" => tool_get_balance(args, ledger, session),
         "list_accounts" => tool_list_accounts(args, ledger, session),
         "query_ledger_lines" => tool_query_ledger_lines(args, ledger, session),
@@ -64,9 +61,9 @@ pub fn dispatch_tool(
         // Single-entry and evidence tools
         "verify_entry" => tool_verify_entry(args, ledger, session),
         "get_entry_status" => tool_get_entry_status(args, ledger, session),
-        "get_inclusion_proof" => tool_get_inclusion_proof(args, ledger, session),
-        "run_compliance_check" => tool_run_compliance_check(args, data_dir, session),
-        "query_audit_log" => tool_query_audit_log(args, data_dir, session),
+        "get_inclusion_proof" | "run_compliance_check" | "query_audit_log" => {
+            evidence_tools::direct(name, args, ledger, session, data_dir)
+        }
         // High-order financial reasoning tools
         "explain_balance" => tool_explain_balance(args, ledger, session),
         "reconcile_account" => tool_reconcile_account(args, ledger, session),
@@ -77,7 +74,6 @@ pub fn dispatch_tool(
         "resolve_account" => tool_resolve_account(args, ledger, session),
         // Correction workflow tools
         "propose_correction" => tool_propose_correction(args, ledger, session),
-        "execute_correction" => tool_execute_correction(args, ledger, session),
         other => anyhow::bail!("Unknown tool: {other}"),
     }
 }
@@ -129,10 +125,18 @@ fn escape_like(s: &str) -> String {
         .replace('\'', "''")
 }
 
+/// Run one read-only SQL statement. MCP tools never write with SQL: entries
+/// go through `prepare_entry` / `request_correction` and human approval.
 fn run_sql(sql: &str, ledger: &Arc<RwLock<LedgerStore>>, session: &Session) -> Result<QueryResult> {
     let stmt = parse_one(sql).map_err(|e| anyhow::anyhow!("SQL parse error: {e}"))?;
     let plan =
         LogicalPlanBuilder::plan(stmt).map_err(|e| anyhow::anyhow!("SQL plan error: {e}"))?;
+    if !plan.is_read_only() {
+        anyhow::bail!(
+            "MCP SQL is read-only. Use prepare_entry to request an entry; a person \
+             approves it with `vledger approval approve <id>`."
+        );
+    }
     check_plan_privilege(session, &plan).map_err(|e| anyhow::anyhow!("Permission denied: {e}"))?;
     let mut store = ledger
         .write()
@@ -207,11 +211,11 @@ fn ledger_value_to_string(v: &LedgerValue) -> String {
     }
 }
 
-fn ok_text(text: impl Into<String>) -> Value {
+pub(crate) fn ok_text(text: impl Into<String>) -> Value {
     json!({ "content": [{ "type": "text", "text": text.into() }], "isError": false })
 }
 
-fn err_text(text: impl Into<String>) -> Value {
+pub(crate) fn err_text(text: impl Into<String>) -> Value {
     json!({ "content": [{ "type": "text", "text": text.into() }], "isError": true })
 }
 
@@ -242,76 +246,6 @@ fn tool_query_ledger(
     match run_sql(sql, ledger, session) {
         Ok(result) => Ok(ok_text(result_to_text(&result))),
         Err(e) => Ok(err_text(format!("Query failed: {e}"))),
-    }
-}
-
-fn tool_post_entry(
-    args: &Value,
-    ledger: &Arc<RwLock<LedgerStore>>,
-    session: &Session,
-) -> Result<Value> {
-    let description = args["description"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("'description' is required"))?;
-    let debit_account = args["debit_account"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("'debit_account' is required"))?;
-    let credit_account = args["credit_account"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("'credit_account' is required"))?;
-    let amount = args["amount"]
-        .as_i64()
-        .ok_or_else(|| anyhow::anyhow!("'amount' is required and must be an integer"))?;
-    let currency = args["currency"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("'currency' is required"))?;
-    let domain = args["domain"].as_str().unwrap_or("main");
-    let external_ref = args["external_ref"].as_str().unwrap_or("");
-    let metadata = args["metadata"].as_str().unwrap_or("");
-
-    if amount <= 0 {
-        return Ok(err_text(
-            "'amount' must be a positive integer in minor units (e.g. cents). \
-                            $100.00 USD = 10000",
-        ));
-    }
-
-    let escape = |s: &str| s.replace('\'', "''");
-    let sql = if !metadata.is_empty() {
-        format!(
-            "INSERT INTO ledger (description, debit_account, credit_account, amount, currency, domain, external_ref, metadata) \
-             VALUES ('{}', '{}', '{}', {}, '{}', '{}', '{}', '{}')",
-            escape(description), escape(debit_account), escape(credit_account),
-            amount, escape(currency), escape(domain), escape(external_ref), escape(metadata),
-        )
-    } else if !external_ref.is_empty() {
-        format!(
-            "INSERT INTO ledger (description, debit_account, credit_account, amount, currency, domain, external_ref) \
-             VALUES ('{}', '{}', '{}', {}, '{}', '{}', '{}')",
-            escape(description), escape(debit_account), escape(credit_account),
-            amount, escape(currency), escape(domain), escape(external_ref),
-        )
-    } else {
-        format!(
-            "INSERT INTO ledger (description, debit_account, credit_account, amount, currency, domain) \
-             VALUES ('{}', '{}', '{}', {}, '{}', '{}')",
-            escape(description), escape(debit_account), escape(credit_account),
-            amount, escape(currency), escape(domain),
-        )
-    };
-
-    match run_sql(&sql, ledger, session) {
-        Ok(result) => {
-            let mut text = result.message.clone();
-            if let Some(seq) = result.entry_sequence {
-                text.push_str(&format!("\nSequence: {seq}"));
-            }
-            if let Some(ref id) = result.entry_id {
-                text.push_str(&format!("\nEntry ID: {id}"));
-            }
-            Ok(ok_text(text))
-        }
-        Err(e) => Ok(err_text(format!("Failed to post entry: {e}"))),
     }
 }
 
@@ -1265,7 +1199,7 @@ fn tool_audit_report(
 ///   disambiguate before proceeding
 ///
 /// The agent MUST call this tool for EVERY named party before calling
-/// `post_entry`. Never infer account identity from transaction context.
+/// `prepare_entry`. Never infer account identity from transaction context.
 fn tool_resolve_account(
     args: &Value,
     ledger: &Arc<RwLock<LedgerStore>>,
@@ -1362,7 +1296,7 @@ fn tool_resolve_account(
                 "To find the actual account, look up the ledger_lines for one \
                           of these entries and identify the account UUID from the \
                           `account_id` column. Then use that UUID as the debit or credit \
-                          account in `post_entry`.\n\n",
+                          account in `prepare_entry`.\n\n",
             );
         }
 
@@ -1403,7 +1337,7 @@ fn tool_resolve_account(
         out.push_str(&format!("| Domain | {domain} |\n"));
         out.push_str(&format!("| Balance | {} minor units |\n\n", balance));
         out.push_str(
-            "✓ This account can be used in `post_entry` as `debit_account` or \
+            "✓ This account can be used in `prepare_entry` as `debit_account` or \
                       `credit_account` using the Account ID above.\n\n",
         );
         out.push_str(
@@ -1450,7 +1384,7 @@ fn tool_resolve_account(
 /// correction entries — before anything is written.
 ///
 /// The agent MUST show this proposal to the user and receive explicit
-/// confirmation before calling `execute_correction`.
+/// confirmation before calling `request_correction`.
 fn tool_propose_correction(
     args: &Value,
     ledger: &Arc<RwLock<LedgerStore>>,
@@ -1497,10 +1431,8 @@ fn tool_propose_correction(
         .map(ledger_value_to_string)
         .collect();
 
-    let entry_id = vals.get(1).cloned().unwrap_or_default();
     let status = vals.get(2).cloned().unwrap_or_default();
     let description = vals.get(3).cloned().unwrap_or_default();
-    let domain = vals.get(4).cloned().unwrap_or_default();
     let content_hash = vals.get(7).cloned().unwrap_or_default();
     let chain_hash = vals.get(8).cloned().unwrap_or_default();
 
@@ -1627,318 +1559,15 @@ fn tool_propose_correction(
     out.push_str("────────────────────────────────────────────\n\n");
     out.push_str("### ⚠ Awaiting confirmation\n\n");
     out.push_str("**Ask the user:** *\"Shall I proceed with this correction?\"*\n\n");
-    out.push_str("If confirmed, call `execute_correction` with:\n");
-    out.push_str("```json\n{\n");
-    out.push_str(&format!("  \"sequence\": {sequence},\n"));
+    out.push_str("If confirmed, call `request_correction` with:\n");
     out.push_str(&format!(
-        "  \"correct_amount_minor_units\": {correct_amount_minor},\n"
+        "```json\n{{\n  \"sequence\": {sequence},\n  \"correct_amount_minor_units\": \
+         {correct_amount_minor},\n  \"reason\": \"<why the original is wrong>\"\n}}\n```\n\n"
     ));
-    out.push_str(&format!("  \"original_description\": \"{description}\",\n"));
-    out.push_str(&format!(
-        "  \"debit_account_id\": \"{debit_account_id}\",\n"
-    ));
-    out.push_str(&format!(
-        "  \"credit_account_id\": \"{credit_account_id}\",\n"
-    ));
-    out.push_str(&format!(
-        "  \"original_amount_minor_units\": {original_amount_minor},\n"
-    ));
-    out.push_str(&format!("  \"currency\": \"{currency}\",\n"));
-    out.push_str(&format!("  \"domain\": \"{domain}\",\n"));
-    out.push_str(&format!("  \"original_entry_id\": \"{entry_id}\"\n"));
-    out.push_str("}\n```\n\n");
-    out.push_str("Do NOT call `execute_correction` without explicit user confirmation.\n");
-
-    Ok(ok_text(out))
-}
-
-/// Step 2 of the correction workflow: execute the reversal and correction
-/// entries after the user has confirmed the proposal from `propose_correction`.
-///
-/// This tool MUST only be called after `propose_correction` has been shown
-/// to the user and they have explicitly confirmed they want to proceed.
-fn tool_execute_correction(
-    args: &Value,
-    ledger: &Arc<RwLock<LedgerStore>>,
-    session: &Session,
-) -> Result<Value> {
-    let sequence = args["sequence"]
-        .as_u64()
-        .ok_or_else(|| anyhow::anyhow!("'sequence' is required"))?;
-    let correct_amount = args["correct_amount_minor_units"]
-        .as_i64()
-        .ok_or_else(|| anyhow::anyhow!("'correct_amount_minor_units' is required"))?;
-    let original_amount = args["original_amount_minor_units"]
-        .as_i64()
-        .ok_or_else(|| anyhow::anyhow!("'original_amount_minor_units' is required"))?;
-    let debit_account_id = args["debit_account_id"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("'debit_account_id' is required"))?;
-    let credit_account_id = args["credit_account_id"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("'credit_account_id' is required"))?;
-    let original_description = args["original_description"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("'original_description' is required"))?;
-    let original_entry_id = args["original_entry_id"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("'original_entry_id' is required"))?;
-    let currency = args["currency"].as_str().unwrap_or("USD");
-    let domain = args["domain"].as_str().unwrap_or("main");
-
-    let escape = |s: &str| s.replace('\'', "''");
-    let fmt = |m: i64| format_amount(m, currency);
-
-    // ── Derive stable, deterministic idempotency keys ─────────────────────────
-    //
-    // These keys are derived entirely from `original_entry_id`, which is
-    // provided by the caller and is stable across retries.  The same strings
-    // are used for both external_ref (the pre-flight lookup uses
-    // WHERE external_ref = '...', which IS a supported SQL filter) and for the
-    // idempotency_key column (which deduplicates at the LedgerStore level on
-    // any subsequent direct post_entry call).
-    let reversal_idem_key = format!("reversal-of-{original_entry_id}");
-    let correction_idem_key = format!("correction-of-{original_entry_id}");
-
-    // ── Pre-flight: detect prior (partial) execution ──────────────────────────
-    //
-    // Query by external_ref — the SQL planner supports WHERE external_ref = '...'
-    // as a first-class indexed filter (ByExternalRef).  idempotency_key is NOT
-    // a supported WHERE predicate in the current planner, so we use external_ref
-    // for the lookup.  The external_ref values are just as deterministic:
-    //   reversal-of-<original_entry_id>
-    //   correction-of-<original_entry_id>
-    //
-    // Three states are possible:
-    //   (a) Neither exists  → first execution, proceed normally.
-    //   (b) Both exist      → fully completed on a prior run; return the
-    //                         existing sequences so the caller gets a valid
-    //                         confirmation without any new writes.
-    //   (c) Only reversal   → agent crashed between the two INSERTs; skip the
-    //                         reversal INSERT and post only the correction.
-    let reversal_ext_ref = &reversal_idem_key;
-    let correction_ext_ref = &correction_idem_key;
-
-    let reversal_exists_sql = format!(
-        "SELECT sequence FROM ledger WHERE external_ref = '{}' LIMIT 1",
-        escape(reversal_ext_ref)
+    out.push_str(
+        "This queues the correction for human approval; nothing is posted until an \
+         approver who is not the requester runs `vledger approval approve <id>`.\n",
     );
-    let correction_exists_sql = format!(
-        "SELECT sequence FROM ledger WHERE external_ref = '{}' LIMIT 1",
-        escape(correction_ext_ref)
-    );
-
-    let existing_reversal_seq: Option<u64> = run_sql(&reversal_exists_sql, ledger, session)
-        .ok()
-        .and_then(|r| r.rows.into_iter().next())
-        .and_then(|row| row.values.into_iter().next())
-        .and_then(|v| match v {
-            vledger_sql::result::Value::BigInt(i) => Some(i as u64),
-            vledger_sql::result::Value::Int(i) => Some(i as u64),
-            _ => None,
-        });
-
-    let existing_correction_seq: Option<u64> = run_sql(&correction_exists_sql, ledger, session)
-        .ok()
-        .and_then(|r| r.rows.into_iter().next())
-        .and_then(|row| row.values.into_iter().next())
-        .and_then(|v| match v {
-            vledger_sql::result::Value::BigInt(i) => Some(i as u64),
-            vledger_sql::result::Value::Int(i) => Some(i as u64),
-            _ => None,
-        });
-
-    // Both entries were already posted on a prior run — return confirmation
-    // without making any new writes.
-    if let (Some(rev_seq), Some(cor_seq)) = (existing_reversal_seq, existing_correction_seq) {
-        let chain_ok = run_sql("SELECT VERIFY_CHAIN()", ledger, session)
-            .ok()
-            .map(|r| result_to_text(&r).to_uppercase().contains("OK"))
-            .unwrap_or(false);
-
-        let mut out = String::new();
-        out.push_str("## Correction Already Applied (Idempotent)\n\n");
-        out.push_str("────────────────────────────────────────────\n\n");
-        out.push_str("This correction was already posted on a prior run. ");
-        out.push_str("No new entries have been written.\n\n");
-        out.push_str("✓ **Reversal** (existing)  \n");
-        out.push_str(&format!("  Sequence: {rev_seq}  \n"));
-        out.push_str(&format!(
-            "  Amount:   {} (original amount reversed)  \n\n",
-            fmt(original_amount)
-        ));
-        out.push_str("✓ **Correction** (existing)  \n");
-        out.push_str(&format!("  Sequence: {cor_seq}  \n"));
-        out.push_str(&format!(
-            "  Amount:   {} (correct amount)  \n\n",
-            fmt(correct_amount)
-        ));
-        out.push_str("────────────────────────────────────────────\n\n");
-        out.push_str(&format!(
-            "| Hash chain | {} |\n",
-            if chain_ok {
-                "✓ Verified"
-            } else {
-                "⚠ Verify manually with VERIFY_CHAIN()"
-            }
-        ));
-        return Ok(ok_text(out));
-    }
-
-    // ── Post the reversal (skip if already posted from a prior partial run) ───
-    let reversal_desc = format!("Reversal of #{sequence} — {}", escape(original_description));
-    let reversal_meta = format!(
-        "{{\"reverses\":\"{original_entry_id}\",\"reason\":\"amount_correction\",\
-         \"original_amount\":{original_amount},\"correct_amount\":{correct_amount}}}"
-    );
-
-    let (reversal_seq, reversal_id) = if let Some(seq) = existing_reversal_seq {
-        // Already posted — reuse the existing sequence from the prior run.
-        let id = run_sql(
-            &format!("SELECT id FROM ledger WHERE sequence = {seq} LIMIT 1"),
-            ledger,
-            session,
-        )
-        .ok()
-        .and_then(|r| r.rows.into_iter().next())
-        .and_then(|row| row.values.into_iter().next())
-        .map(|v| ledger_value_to_string(&v))
-        .unwrap_or_else(|| "?".to_string());
-        (Some(seq), id)
-    } else {
-        let reversal_sql = format!(
-            "INSERT INTO ledger \
-             (description, debit_account, credit_account, amount, currency, domain, \
-              external_ref, idempotency_key, metadata) \
-             VALUES ('{}', '{}', '{}', {}, '{}', '{}', 'reversal-of-{}', '{}', '{}')",
-            escape(&reversal_desc),
-            escape(credit_account_id), // flip: original credit becomes debit
-            escape(debit_account_id),  // flip: original debit becomes credit
-            original_amount,
-            escape(currency),
-            escape(domain),
-            escape(original_entry_id),
-            escape(&reversal_idem_key),
-            escape(&reversal_meta),
-        );
-
-        let result = match run_sql(&reversal_sql, ledger, session) {
-            Ok(r) => r,
-            Err(e) => return Ok(err_text(format!("Failed to post reversal: {e}"))),
-        };
-
-        let id = result
-            .entry_id
-            .map(|u| u.to_string())
-            .unwrap_or_else(|| "?".to_string());
-        (result.entry_sequence, id)
-    };
-
-    // ── Post the correction ───────────────────────────────────────────────────
-    let correction_desc = format!(
-        "Correction of #{sequence} — {}",
-        escape(original_description)
-    );
-    let correction_meta = format!(
-        "{{\"corrects\":\"{original_entry_id}\",\"reason\":\"amount_correction\",\
-         \"original_amount\":{original_amount},\"correct_amount\":{correct_amount}}}"
-    );
-    let correction_sql = format!(
-        "INSERT INTO ledger \
-         (description, debit_account, credit_account, amount, currency, domain, \
-          external_ref, idempotency_key, metadata) \
-         VALUES ('{}', '{}', '{}', {}, '{}', '{}', 'correction-of-{}', '{}', '{}')",
-        escape(&correction_desc),
-        escape(debit_account_id),
-        escape(credit_account_id),
-        correct_amount,
-        escape(currency),
-        escape(domain),
-        escape(original_entry_id),
-        escape(&correction_idem_key),
-        escape(&correction_meta),
-    );
-
-    let correction_result = match run_sql(&correction_sql, ledger, session) {
-        Ok(r) => r,
-        Err(e) => {
-            return Ok(err_text(format!(
-                "Reversal was posted (sequence {:?}) but correction FAILED: {e}\n\
-             The ledger now has an unmatched reversal. Post the correction manually.",
-                reversal_seq
-            )))
-        }
-    };
-
-    let correction_seq = correction_result.entry_sequence;
-    let correction_id = correction_result
-        .entry_id
-        .map(|u| u.to_string())
-        .unwrap_or_else(|| "?".to_string());
-
-    // ── Verify chain integrity ────────────────────────────────────────────────
-    let chain_ok = run_sql("SELECT VERIFY_CHAIN()", ledger, session)
-        .ok()
-        .map(|r| result_to_text(&r).to_uppercase().contains("OK"))
-        .unwrap_or(false);
-
-    // ── Build confirmation summary ────────────────────────────────────────────
-    let mut out = String::new();
-    out.push_str("## Correction Complete\n\n");
-    out.push_str("────────────────────────────────────────────\n\n");
-
-    out.push_str("✓ **Reversal posted**  \n");
-    out.push_str(&format!(
-        "  Sequence: {}  \n",
-        reversal_seq.map(|s| s.to_string()).unwrap_or("?".into())
-    ));
-    out.push_str(&format!("  Entry ID: {}  \n", reversal_id));
-    out.push_str(&format!(
-        "  Amount:   {} (original amount reversed)  \n\n",
-        fmt(original_amount)
-    ));
-
-    out.push_str("✓ **Correction posted**  \n");
-    out.push_str(&format!(
-        "  Sequence: {}  \n",
-        correction_seq.map(|s| s.to_string()).unwrap_or("?".into())
-    ));
-    out.push_str(&format!("  Entry ID: {}  \n", correction_id));
-    out.push_str(&format!(
-        "  Amount:   {} (correct amount)  \n\n",
-        fmt(correct_amount)
-    ));
-
-    out.push_str("────────────────────────────────────────────\n\n");
-    out.push_str("| Check | Result |\n|---|---|\n");
-    out.push_str("| Double-entry balanced | ✓ Both entries balance |\n");
-    out.push_str(&format!(
-        "| Original entry #{sequence} | ✓ PRESERVED — not modified |\n"
-    ));
-    out.push_str(&format!(
-        "| Hash chain | {} |\n",
-        if chain_ok {
-            "✓ Extended and verified"
-        } else {
-            "⚠ Verify manually with VERIFY_CHAIN()"
-        }
-    ));
-    out.push_str(&format!("| Net adjustment | {} |\n\n", {
-        let adj = correct_amount - original_amount;
-        if adj >= 0 {
-            format!("+{}", fmt(adj))
-        } else {
-            format!("-{}", fmt(adj.abs()))
-        }
-    }));
-
-    out.push_str(&format!(
-        "The ledger now reflects {} for this transaction. \
-         The original entry #{sequence} at {} is preserved in full with its \
-         original content_hash and chain_hash intact.\n",
-        fmt(correct_amount),
-        fmt(original_amount),
-    ));
 
     Ok(ok_text(out))
 }
@@ -2049,7 +1678,8 @@ mod tests {
         );
         for expected in [
             "query_ledger",
-            "post_entry",
+            "prepare_entry",
+            "get_approval_status",
             "get_balance",
             "list_accounts",
             "query_ledger_lines",
@@ -2062,9 +1692,15 @@ mod tests {
             "audit_report",
             "resolve_account",
             "propose_correction",
-            "execute_correction",
+            "request_correction",
         ] {
             assert!(names.contains(&expected), "tool_list is missing {expected}");
+        }
+        for removed in ["post_entry", "execute_correction"] {
+            assert!(
+                !names.contains(&removed),
+                "{removed} must not be advertised"
+            );
         }
         for tool in tools["tools"].as_array().unwrap() {
             assert!(
@@ -2087,15 +1723,25 @@ mod tests {
                 .clone()
         };
 
-        let post = by_name("post_entry");
-        let required: Vec<&str> = post["inputSchema"]["required"]
+        let prepare = by_name("prepare_entry");
+        let required: Vec<&str> = prepare["inputSchema"]["required"]
             .as_array()
             .unwrap()
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        for field in ["description", "debit_account", "credit_account", "amount"] {
-            assert!(required.contains(&field), "post_entry must require {field}");
+        for field in [
+            "description",
+            "debit_account",
+            "credit_account",
+            "amount",
+            "currency",
+            "idempotency_key",
+        ] {
+            assert!(
+                required.contains(&field),
+                "prepare_entry must require {field}"
+            );
         }
 
         let query = by_name("query_ledger");
@@ -2103,66 +1749,40 @@ mod tests {
     }
 
     #[test]
-    fn post_entry_rejects_non_positive_amounts() {
+    fn write_tools_are_not_dispatchable() {
         let (dir, ledger) = ledger();
-        for amount in [0, -1, -100] {
-            let result = dispatch_tool(
-                "post_entry",
-                &json!({
-                    "description": "invalid",
-                    "debit_account": "A",
-                    "credit_account": "B",
-                    "amount": amount,
-                    "currency": "USD",
-                }),
-                &ledger,
-                &session(Role::Operator),
-                dir.path(),
-            )
-            .unwrap();
-            assert_eq!(result["isError"], Value::Bool(true), "amount {amount}");
-            assert!(text(&result).contains("positive integer"));
+        for tool in ["post_entry", "execute_correction"] {
+            let err = dispatch_tool(tool, &json!({}), &ledger, &session(Role::Admin), dir.path())
+                .unwrap_err();
+            assert!(err.to_string().contains("Unknown tool"), "{tool}: {err}");
         }
     }
 
     #[test]
-    fn post_entry_requires_its_mandatory_arguments() {
-        let (dir, ledger) = ledger();
-        let err = dispatch_tool(
-            "post_entry",
-            &json!({}),
-            &ledger,
-            &session(Role::Operator),
-            dir.path(),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("description"), "{err}");
+    fn query_ledger_cannot_rewrite_or_delete_entries() {
+        let (_dir, ledger) = ledger();
+        for sql in [
+            "UPDATE ledger SET amount = 1 WHERE sequence = 1",
+            "DELETE FROM ledger WHERE sequence = 1",
+        ] {
+            let result = query_tool(sql, &ledger, &session(Role::Admin));
+            assert_eq!(result["isError"], Value::Bool(true), "{sql}");
+        }
     }
 
     #[test]
-    fn read_only_sessions_cannot_write_through_tools() {
-        let (dir, ledger) = ledger();
-        let result = dispatch_tool(
-            "post_entry",
-            &json!({
-                "description": "should be denied",
-                "debit_account": "A",
-                "credit_account": "B",
-                "amount": 100,
-                "currency": "USD",
-            }),
-            &ledger,
-            &session(Role::ReadOnly),
-            dir.path(),
-        )
-        .unwrap();
-
-        assert_eq!(result["isError"], Value::Bool(true));
-        let message = text(&result);
-        assert!(
-            message.contains("Permission denied") || message.contains("Failed to post entry"),
-            "unexpected message: {message}"
-        );
+    fn query_ledger_refuses_writes_for_every_role() {
+        let (_dir, ledger) = ledger();
+        for sql in [
+            "INSERT INTO ledger (description, debit_account, credit_account, amount, currency) \
+             VALUES ('x', 'A', 'B', 100, 'USD')",
+            "INSERT INTO accounts (code, name, account_type, currency) \
+             VALUES ('X', 'X', 'asset', 'USD')",
+        ] {
+            let result = query_tool(sql, &ledger, &session(Role::Admin));
+            assert_eq!(result["isError"], Value::Bool(true), "{sql}");
+            assert!(text(&result).contains("read-only"), "{}", text(&result));
+        }
     }
 
     #[test]

@@ -11,6 +11,18 @@
 //!   Client → {"sql": "SELECT * FROM ledger", "token": "<hex-token>"}
 //!   Server → {"ok": true, "rows": [...], "proof": {...}, "message": "..."}
 //!          | {"ok": false, "error": "..."}
+//!
+//! Approval workflow (see [`ApprovalCommand`]):
+//!   Client → {"approval": {"op": "list"}, "token": "<hex-token>"}
+//!   Server → {"ok": true, "approval": [...], "message": "..."}
+//!
+//! Evidence (see [`EvidenceCommand`]):
+//!   Client → {"evidence": {"op": "audit_log", "limit": 50}, "token": "<hex-token>"}
+//!   Server → {"ok": true, "evidence": {...}}
+//!
+//! An MCP server acting for an AI agent adds `"agent": {"session_id": …,
+//! "client_name": …}` to its auth frame. That connection may read and
+//! prepare entries but cannot write with SQL or approve/reject.
 
 use serde::{Deserialize, Serialize};
 use vledger_sql::result::{MerkleProof, Row};
@@ -20,6 +32,9 @@ use vledger_sql::result::{MerkleProof, Row};
 pub struct AuthCredentials {
     pub username: String,
     pub password: String,
+    /// Present when an MCP server authenticates on behalf of an AI agent.
+    #[serde(default)]
+    pub agent: Option<vledger_foureyes::AgentContext>,
 }
 
 /// A request frame sent by the client.
@@ -36,6 +51,60 @@ pub struct Request {
     pub with_proof: bool,
     /// Admin command (e.g. set_password). Requires admin role.
     pub admin: Option<AdminCommand>,
+    /// Approval workflow command.
+    pub approval: Option<ApprovalCommand>,
+    /// Evidence command (inclusion proof, compliance check, audit log).
+    pub evidence: Option<EvidenceCommand>,
+}
+
+/// An evidence command, run by the server against its own ledger, audit
+/// log, and compliance evidence.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum EvidenceCommand {
+    /// Merkle inclusion proof for `sequence` within `[from_seq, to_seq]`.
+    InclusionProof {
+        sequence: u64,
+        from_seq: u64,
+        to_seq: u64,
+    },
+    /// SOC 2 or PCI-DSS evaluation (admin/auditor, unrestricted).
+    ComplianceCheck {
+        standard: String,
+        from: Option<chrono::DateTime<chrono::Utc>>,
+        to: Option<chrono::DateTime<chrono::Utc>>,
+    },
+    /// Recent audit events with a chain check (admin/auditor, unrestricted).
+    AuditLog {
+        #[serde(flatten)]
+        query: crate::evidence::AuditQuery,
+    },
+}
+
+/// An approval workflow command.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ApprovalCommand {
+    /// Validate one entry and queue it for approval.
+    PrepareEntry {
+        entry: vledger_sql::planner::EntrySpec,
+        idempotency_key: String,
+    },
+    /// Queue a reversal and corrected entry for an existing entry.
+    RequestCorrection {
+        sequence: u64,
+        correct_amount_minor_units: i64,
+        /// Why the original is wrong (required).
+        reason: String,
+    },
+    /// Pending requests visible to the caller.
+    List,
+    /// One request in any state.
+    Show { id: uuid::Uuid },
+    /// Sign off on a request (people only; refused for agent connections).
+    Approve { id: uuid::Uuid },
+    /// Reject a request (people only; refused for agent connections).
+    Reject { id: uuid::Uuid, reason: String },
 }
 
 /// An admin command sent by the client.
@@ -83,6 +152,12 @@ pub struct Response {
     /// Role of the authenticated user.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    /// Approval record(s) returned by an [`ApprovalCommand`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<serde_json::Value>,
+    /// Result of an [`EvidenceCommand`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<serde_json::Value>,
 }
 
 /// JSON-serialisable proof summary.
@@ -140,6 +215,8 @@ impl Response {
             message,
             token: None,
             role: None,
+            approval: None,
+            evidence: None,
         }
     }
 
@@ -154,6 +231,42 @@ impl Response {
             message: "authenticated".into(),
             token: Some(token),
             role: Some(role),
+            approval: None,
+            evidence: None,
+        }
+    }
+
+    /// A successful approval command carrying `approval` data.
+    pub fn approval(message: impl Into<String>, approval: serde_json::Value) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            columns: vec![],
+            rows: vec![],
+            rows_affected: 0,
+            proof: None,
+            message: message.into(),
+            token: None,
+            role: None,
+            approval: Some(approval),
+            evidence: None,
+        }
+    }
+
+    /// A successful evidence command carrying its result.
+    pub fn evidence(evidence: serde_json::Value) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            columns: vec![],
+            rows: vec![],
+            rows_affected: 0,
+            proof: None,
+            message: String::new(),
+            token: None,
+            role: None,
+            approval: None,
+            evidence: Some(evidence),
         }
     }
 
@@ -168,6 +281,8 @@ impl Response {
             message: String::new(),
             token: None,
             role: None,
+            approval: None,
+            evidence: None,
         }
     }
 }

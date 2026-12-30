@@ -158,7 +158,7 @@ mod tests {
         let shutdown = CancellationToken::new();
         let monitor = LicenseMonitor::start_with_interval(
             dir.path(),
-            signed(LicenseTier::Starter),
+            signed(LicenseTier::Growth),
             shutdown.clone(),
             Duration::from_millis(20),
         );
@@ -208,7 +208,7 @@ mod tests {
         let shutdown = CancellationToken::new();
         let monitor = LicenseMonitor::start_with_interval(
             dir.path(),
-            signed(LicenseTier::Starter),
+            signed(LicenseTier::Growth),
             shutdown.clone(),
             Duration::from_secs(3600),
         );

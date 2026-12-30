@@ -105,7 +105,7 @@ mod tests {
             "issued_at":  "2026-01-01",
             "expires_at": "2099-12-31",
             "features":   ["pgwire", "replication", "hsm", "compliance_report",
-                           "audit_export_unlimited", "multi_node"],
+                           "audit_export_unlimited"],
             "signature":  "0".repeat(128)  // 64 bytes of zeros — invalid
         });
         std::fs::write(&path, serde_json::to_string(&tampered).unwrap()).unwrap();
@@ -165,7 +165,7 @@ mod tests {
         let file = LicenseFile {
             licensee: "old-corp".into(),
             email: "ops@old-corp.com".into(),
-            tier: "starter".into(),
+            tier: "growth".into(),
             issued_at: "2020-01-01".into(),
             expires_at: "2021-01-01".into(), // in the past
             features: vec!["pgwire".into()],
@@ -231,38 +231,116 @@ mod tests {
     // LicenseTier display and parse
     // ─────────────────────────────────────────────────────────────────────
 
-    /// LicenseTier Display and FromStr round-trip for all variants.
+    /// LicenseTier Display, id, and serde forms all parse back to the tier.
     #[test]
     fn license_tier_display_parse_roundtrip() {
-        let tiers = [
-            LicenseTier::Free,
-            LicenseTier::Starter,
-            LicenseTier::Growth,
-            LicenseTier::Enterprise,
-        ];
-        for tier in &tiers {
-            let s = tier.to_string();
-            let parsed: LicenseTier = s.parse().expect("tier must parse from its own display");
+        for tier in LicenseTier::ALL {
+            let from_display: LicenseTier = tier
+                .to_string()
+                .parse()
+                .expect("tier must parse from its own display");
+            assert_eq!(from_display, tier, "display roundtrip failed for {tier:?}");
+
+            let from_id: LicenseTier = tier.id().parse().expect("tier must parse from its id");
+            assert_eq!(from_id, tier, "id roundtrip failed for {tier:?}");
+
+            let json = serde_json::to_string(&tier).unwrap();
             assert_eq!(
-                &parsed, tier,
-                "tier display/parse roundtrip failed for {tier:?}"
+                json,
+                format!("\"{}\"", tier.id()),
+                "serde form must match id"
             );
         }
     }
 
-    /// LicenseTier::display_name returns a human-readable non-empty string.
+    /// The retired Starter tier no longer parses.
     #[test]
-    fn license_tier_display_name_non_empty() {
+    fn license_tier_parse_rejects_retired_starter() {
+        let result: Result<LicenseTier, _> = "starter".parse();
+        let err = result.expect_err("'starter' was retired and must not parse");
+        assert!(
+            err.contains("enterprise_plus"),
+            "error must list valid tiers: {err}"
+        );
+    }
+
+    /// A verified license for the retired Starter tier is rejected with an
+    /// actionable error, so load_or_free falls back to Free.
+    #[test]
+    fn verified_starter_license_is_rejected_as_unknown_tier() {
+        let file = LicenseFile {
+            licensee: "legacy-corp".into(),
+            email: "ops@legacy.com".into(),
+            tier: "starter".into(),
+            issued_at: "2026-01-01".into(),
+            expires_at: "2099-12-31".into(),
+            features: vec!["pgwire".into(), "agentic_ai".into()],
+            signature: String::new(),
+        };
+        let err = LicenseStore::from_verified_file(file).unwrap_err();
+        assert!(
+            matches!(&err, LicenseError::UnknownTier { tier } if tier == "starter"),
+            "expected UnknownTier, got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("pavon@vectorguardlabs.com"),
+            "{err}"
+        );
+    }
+
+    /// Feature names dropped from the format (e.g. "multi_node") are ignored
+    /// so licenses issued before the change still load.
+    #[test]
+    fn verified_license_ignores_retired_feature_names() {
+        let file = LicenseFile {
+            licensee: "acme".into(),
+            email: "ops@acme.com".into(),
+            tier: "enterprise".into(),
+            issued_at: "2026-01-01".into(),
+            expires_at: "2099-12-31".into(),
+            features: vec!["hsm".into(), "multi_node".into()],
+            signature: String::new(),
+        };
+        let license = LicenseStore::from_verified_file(file).unwrap();
+        assert_eq!(license.tier, LicenseTier::Enterprise);
+        assert_eq!(license.features, vec![Feature::Hsm]);
+    }
+
+    /// Node caps per tier: one primary plus `max_replicas` standbys.
+    #[test]
+    fn max_replicas_matches_published_node_limits() {
+        assert_eq!(LicenseTier::Free.max_replicas(), 0);
+        assert_eq!(LicenseTier::Growth.max_replicas(), 1);
+        assert_eq!(LicenseTier::Enterprise.max_replicas() + 1, 5);
+        assert_eq!(LicenseTier::EnterprisePlus.max_replicas() + 1, 10);
+    }
+
+    /// Feature sets: Free has none, Growth lacks HSM, Enterprise tiers have all.
+    #[test]
+    fn tier_default_features() {
+        assert!(LicenseTier::Free.default_features().is_empty());
+        let growth = LicenseTier::Growth.default_features();
+        assert!(growth.contains(&Feature::PgWire));
+        assert!(growth.contains(&Feature::AgenticAi));
+        assert!(growth.contains(&Feature::AuditExportUnlimited));
+        assert!(!growth.contains(&Feature::Hsm));
+        for tier in [LicenseTier::Enterprise, LicenseTier::EnterprisePlus] {
+            assert_eq!(tier.default_features(), Feature::ALL.to_vec(), "{tier:?}");
+        }
+    }
+
+    /// Audit export: 30 days without AuditExportUnlimited, unlimited with it.
+    #[test]
+    fn audit_lookback_days_by_tier() {
+        assert_eq!(LicenseStore::free().audit_lookback_days(), Some(30));
         for tier in [
-            LicenseTier::Free,
-            LicenseTier::Starter,
             LicenseTier::Growth,
             LicenseTier::Enterprise,
+            LicenseTier::EnterprisePlus,
         ] {
-            assert!(
-                !tier.display_name().is_empty(),
-                "display_name must not be empty for {tier:?}"
-            );
+            let mut license = LicenseStore::free();
+            license.tier = tier;
+            assert_eq!(license.audit_lookback_days(), None, "{:?}", license.tier);
         }
     }
 

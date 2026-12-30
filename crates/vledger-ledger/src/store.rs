@@ -189,6 +189,17 @@ pub struct ReconciliationRecord {
 /// State is durable: every write is WAL-fsynced and page-fsynced before
 /// `post_entry` returns. On restart, `open()` replays the WAL to rebuild
 /// all in-memory indexes.
+/// What to record on a reversal entry. See [`LedgerStore::reverse_with`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReversalDetails {
+    pub description: String,
+    pub domain: String,
+    /// Approvers who authorized the reversal (four-eyes field).
+    pub approved_by: Option<String>,
+    /// JSON metadata, covered by the entry's content hash.
+    pub metadata: Option<String>,
+}
+
 pub struct LedgerStore {
     // ── Durable storage ───────────────────────────────────────────────────
     tx_manager: TransactionManager,
@@ -1094,44 +1105,52 @@ impl LedgerStore {
 
     // ── Journal entry posting ─────────────────────────────────────────────
 
-    /// Post a journal entry. This is the sole financial write path.
+    /// Run every check [`post_entry`](Self::post_entry) performs before it
+    /// commits, without writing anything.
     ///
-    /// Guarantees (all enforced before WAL commit returns):
-    /// - Entry is balanced (debits == credits)
-    /// - All accounts exist and are active
-    /// - Currency matches per account
-    /// - Non-negative balance enforced for Asset/Expense accounts
-    /// - Exposure limits respected
-    /// - Four-eyes approval checked where required
-    /// - Idempotency key deduplication
-    /// - BLAKE3 hash chain extended
-    /// - WAL record written (and fsynced in `per_record` mode; flushed within
-    ///   the group-commit interval in `group_commit` mode — the default)
-    pub fn post_entry(&mut self, mut entry: JournalEntry) -> Result<u64, LedgerError> {
-        // 1. Structural validation
+    /// Returns `Ok(Some(sequence))` when the entry's idempotency key was
+    /// already committed with the same payload (a safe retry), `Ok(None)`
+    /// when the entry would be accepted now.
+    ///
+    /// # Errors
+    /// Returns the same [`LedgerError`] `post_entry` would return.
+    pub fn validate_entry(&self, entry: &JournalEntry) -> Result<Option<u64>, LedgerError> {
         entry.validate()?;
+        if let Some(existing) = self.committed_duplicate(entry)? {
+            return Ok(Some(existing));
+        }
+        self.validate_lines(entry)?;
+        self.validate_aggregates(entry)?;
+        Ok(None)
+    }
 
+    fn committed_duplicate(&self, entry: &JournalEntry) -> Result<Option<u64>, LedgerError> {
         // 2. Idempotency check — SQLite index lookup (O(1) via idx_entries_idem_key).
         //    The in-memory HashSet has been removed; SQLite is the sole source of truth.
-        if let Some(ref key) = entry.idempotency_key {
-            if let Some(existing) = self
-                .entry_db
-                .entry_for_idempotency_key(&entry.domain, key)
-                .unwrap_or(None)
-            {
-                if existing.payload_fingerprint() == entry.payload_fingerprint() {
-                    // Safe retry of the same business request — return the
-                    // sequence that was already committed.
-                    return Ok(existing.sequence);
-                }
-                return Err(LedgerError::IdempotencyConflict(format!(
-                    "key '{key}' was already used in domain '{}' with a different payload \
-                     (sequence {})",
-                    entry.domain, existing.sequence
-                )));
-            }
+        //    A lookup failure is an error: skipping the check could post a
+        //    duplicate.
+        let Some(ref key) = entry.idempotency_key else {
+            return Ok(None);
+        };
+        let Some(existing) = self
+            .entry_db
+            .entry_for_idempotency_key(&entry.domain, key)?
+        else {
+            return Ok(None);
+        };
+        if existing.payload_fingerprint() == entry.payload_fingerprint() {
+            // Safe retry of the same business request — return the
+            // sequence that was already committed.
+            return Ok(Some(existing.sequence));
         }
+        Err(LedgerError::IdempotencyConflict(format!(
+            "key '{key}' was already used in domain '{}' with a different payload \
+             (sequence {})",
+            entry.domain, existing.sequence
+        )))
+    }
 
+    fn validate_lines(&self, entry: &JournalEntry) -> Result<(), LedgerError> {
         // 3. Per-line account-level validation (existence, status, currency, four-eyes).
         //    Exposure limits and balance checks are done in aggregate below.
         for line in &entry.lines {
@@ -1192,7 +1211,10 @@ impl LedgerStore {
                 return Err(LedgerError::FourEyesRequired);
             }
         }
+        Ok(())
+    }
 
+    fn validate_aggregates(&self, entry: &JournalEntry) -> Result<(), LedgerError> {
         // 4. Aggregate financial invariants — evaluated over the TOTAL effect of
         //    the whole entry on each account, not line-by-line.
         //
@@ -1276,6 +1298,27 @@ impl LedgerStore {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Post a journal entry. This is the sole financial write path.
+    ///
+    /// Guarantees (all enforced before WAL commit returns):
+    /// - Entry is balanced (debits == credits)
+    /// - All accounts exist and are active
+    /// - Currency matches per account
+    /// - Non-negative balance enforced for Asset/Expense accounts
+    /// - Exposure limits respected
+    /// - Four-eyes approval checked where required
+    /// - Idempotency key deduplication
+    /// - BLAKE3 hash chain extended
+    /// - WAL record written (and fsynced in `per_record` mode; flushed within
+    ///   the group-commit interval in `group_commit` mode — the default)
+    pub fn post_entry(&mut self, mut entry: JournalEntry) -> Result<u64, LedgerError> {
+        // 1–4. Structural, idempotency, per-line, and aggregate validation.
+        if let Some(existing) = self.validate_entry(&entry)? {
+            return Ok(existing);
+        }
 
         // 5. Assign sequence and finalize chain hash.
         // Content hash was pre-computed before the lock was acquired
@@ -1345,23 +1388,30 @@ impl LedgerStore {
         description: impl Into<String>,
         domain: impl Into<String>,
     ) -> Result<Uuid, LedgerError> {
-        // Fetch original entry from SQLite index.
+        let details = ReversalDetails {
+            description: description.into(),
+            domain: domain.into(),
+            approved_by: None,
+            metadata: None,
+        };
+        self.reverse_with(entry_id, details)
+            .map(|reversal| reversal.id)
+    }
+
+    /// [`reverse_entry`](Self::reverse_entry) with the approvers and
+    /// hash-protected metadata recorded on the reversal, as used by the
+    /// approval workflow. Returns the committed reversal entry.
+    ///
+    /// # Errors
+    /// Same as [`reverse_entry`](Self::reverse_entry).
+    pub fn reverse_with(
+        &mut self,
+        entry_id: Uuid,
+        details: ReversalDetails,
+    ) -> Result<JournalEntry, LedgerError> {
         let original = self
             .entry_db
-            .get_by_sequence(
-                // We need to find by entry UUID, not sequence. Scan SQLite.
-                // Use stream_all to find the sequence for this entry_id.
-                {
-                    let mut found_seq: Option<u64> = None;
-                    let _ = self.entry_db.stream_all(|e| {
-                        if e.id == entry_id {
-                            found_seq = Some(e.sequence);
-                        }
-                        Ok(())
-                    });
-                    found_seq.ok_or_else(|| LedgerError::EntryNotFound(entry_id.to_string()))?
-                },
-            )?
+            .get_by_uuid(&entry_id)?
             .ok_or_else(|| LedgerError::EntryNotFound(entry_id.to_string()))?;
 
         // Only Posted entries may be reversed.
@@ -1403,13 +1453,11 @@ impl LedgerStore {
             })
             .collect();
 
-        let domain_str = domain.into();
-        let desc_str = description.into();
         let mut reversal = JournalEntry {
             id: Uuid::new_v4(),
             sequence: 0,
             status: EntryStatus::Reversal,
-            description: desc_str,
+            description: details.description,
             lines: reversal_lines,
             effective_at: Utc::now(),
             posted_at: Utc::now(),
@@ -1417,12 +1465,12 @@ impl LedgerStore {
             idempotency_key: None,
             reverses_entry_id: Some(entry_id),
             reversed_by_entry_id: None,
-            domain: domain_str,
+            domain: details.domain,
             content_hash: ZERO_HASH,
             prev_hash: ZERO_HASH,
             chain_hash: ZERO_HASH,
-            approved_by: None,
-            metadata: None,
+            approved_by: details.approved_by,
+            metadata: details.metadata,
         };
 
         let seq = self.next_sequence.fetch_add(1, Ordering::SeqCst);
@@ -1453,6 +1501,7 @@ impl LedgerStore {
 
         // Update in-memory state — only after durable commit.
         self.last_chain_hash = reversal.chain_hash;
+        self.last_committed_entry_bytes = Some(reversal_bytes);
 
         // Register the reversal event index.
         self.reversal_event_index.insert(entry_id, reversal_id);
@@ -1491,7 +1540,7 @@ impl LedgerStore {
             reversal_entry = %reversal_id,
             "Entry reversed (append-only, atomic)"
         );
-        Ok(reversal_id)
+        Ok(reversal)
     }
 
     /// Derive the query-time lifecycle status of an entry in O(1).

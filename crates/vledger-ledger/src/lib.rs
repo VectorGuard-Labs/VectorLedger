@@ -49,6 +49,8 @@ mod settlement_tests;
 pub mod store;
 #[cfg(test)]
 mod stress_tests;
+#[cfg(test)]
+mod validate_tests;
 pub mod wal_checkpoint;
 
 pub use account::{Account, AccountId, AccountType};
@@ -57,4 +59,6 @@ pub use currency::Currency;
 pub use entry::{EntryStatus, JournalEntry, JournalEntryBuilder, JournalLine};
 pub use error::LedgerError;
 pub use lockfile::{DataDirLock, LockError};
-pub use store::{LedgerStore, ReconciliationDiscrepancy, ReversalEvent, SettlementEvent};
+pub use store::{
+    LedgerStore, ReconciliationDiscrepancy, ReversalDetails, ReversalEvent, SettlementEvent,
+};

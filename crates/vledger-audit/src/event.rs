@@ -46,20 +46,54 @@ pub enum AuditEventKind {
         success: bool,
         peer_addr: String,
     },
-    /// A journal entry was submitted for four-eyes approval.
-    FourEyesSubmitted {
+    /// One or more journal entries were submitted for human approval.
+    ApprovalRequested {
         approval_id: Uuid,
-        entry_id: Uuid,
-        submitter: String,
+        /// `"entry"` or `"correction"`.
+        request_kind: String,
+        requested_by: String,
+        /// MCP session that prepared the request, when an AI agent did.
+        agent_session: Option<String>,
+        /// MCP client name reported by the agent, when an AI agent did.
+        agent_client: Option<String>,
+        entry_count: usize,
+        amount_sum: i64,
+        currency: String,
         domain: String,
+        required_approvals: u8,
+        /// Why this many approvals are required.
+        risk: String,
+        idempotency_key: String,
+        /// For a correction: the original entry it compensates.
+        corrects_entry_id: Option<Uuid>,
+        /// For a correction: why the original is wrong.
+        reason: Option<String>,
     },
-    /// A four-eyes approval was granted.
-    FourEyesApproved { approval_id: Uuid, approver: String },
-    /// A four-eyes approval was rejected.
-    FourEyesRejected {
+    /// An approver signed off on a request.
+    ApprovalGranted {
         approval_id: Uuid,
         approver: String,
+        approvals: u8,
+        required_approvals: u8,
+    },
+    /// A request was rejected; none of its entries were posted.
+    ApprovalRejected {
+        approval_id: Uuid,
+        rejected_by: String,
         reason: String,
+    },
+    /// An entry from a fully approved request was committed to the ledger.
+    ApprovedEntryPosted {
+        approval_id: Uuid,
+        entry_id: Uuid,
+        entry_sequence: u64,
+        requested_by: String,
+        approved_by: Vec<String>,
+        agent_session: Option<String>,
+        /// Hex chain hash of the committed entry.
+        entry_chain_hash: String,
+        /// For a correction's entries: the original entry they compensate.
+        corrects_entry_id: Option<Uuid>,
     },
     /// A backup snapshot was created.
     BackupCreated {
@@ -94,9 +128,10 @@ impl AuditEventKind {
             Self::KeyRotated { .. } => "key_rotated",
             Self::ReplicationEvent { .. } => "replication_event",
             Self::AuthEvent { .. } => "auth_event",
-            Self::FourEyesSubmitted { .. } => "four_eyes_submitted",
-            Self::FourEyesApproved { .. } => "four_eyes_approved",
-            Self::FourEyesRejected { .. } => "four_eyes_rejected",
+            Self::ApprovalRequested { .. } => "approval_requested",
+            Self::ApprovalGranted { .. } => "approval_granted",
+            Self::ApprovalRejected { .. } => "approval_rejected",
+            Self::ApprovedEntryPosted { .. } => "approved_entry_posted",
             Self::BackupCreated { .. } => "backup_created",
             Self::LedgerExported { .. } => "ledger_exported",
             Self::KeyRotationStarted { .. } => "key_rotation_started",

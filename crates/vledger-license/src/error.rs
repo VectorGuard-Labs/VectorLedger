@@ -24,6 +24,13 @@ pub enum LicenseError {
     )]
     FeatureNotEntitled { feature: Feature, tier: String },
 
+    #[error(
+        "License tier '{tier}' is not offered by this version of VectorLedger \
+         (available tiers: free, growth, enterprise, enterprise_plus).\n\
+         Contact pavon@vectorguardlabs.com for a replacement license."
+    )]
+    UnknownTier { tier: String },
+
     #[error("License field '{field}' is missing or malformed")]
     MalformedField { field: String },
 

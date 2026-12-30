@@ -1,6 +1,9 @@
 //! # vledger-server — TLS 1.3 server with authentication and authorisation.
 
 pub mod alert;
+pub mod approvals;
+#[cfg(test)]
+mod approvals_tests;
 pub mod auth;
 #[cfg(test)]
 mod auth_hardening_tests;
@@ -8,6 +11,7 @@ mod auth_hardening_tests;
 mod auth_tests;
 pub mod config;
 pub mod error;
+pub mod evidence;
 pub mod handler;
 pub mod metrics;
 pub mod protocol;
@@ -82,9 +86,28 @@ pub struct Server {
     /// connection handler so audit events are written with a single monotonic
     /// sequence.
     audit_log: Option<Arc<vledger_audit::AuditLog>>,
+    /// Approval queue for agent-prepared and four-eyes entries.
+    approvals: Option<Arc<approvals::ApprovalService>>,
+    /// Data directory, for evidence operations that read the audit log,
+    /// license, and compliance evidence.
+    data_dir: Option<std::path::PathBuf>,
 }
 
 impl Server {
+    /// Serve audit-log and compliance evidence from `data_dir`.
+    #[must_use]
+    pub fn with_data_dir(mut self, data_dir: std::path::PathBuf) -> Self {
+        self.data_dir = Some(data_dir);
+        self
+    }
+
+    /// Serve the approval workflow from `service`.
+    #[must_use]
+    pub fn with_approvals(mut self, service: Arc<approvals::ApprovalService>) -> Self {
+        self.approvals = Some(service);
+        self
+    }
+
     /// Create a server.
     pub fn new(config: ServerConfig, ledger: LedgerStore) -> Self {
         let catalog_dir = config
@@ -131,6 +154,8 @@ impl Server {
             user_store: Arc::new(user_store),
             shipper: None,
             audit_log: None,
+            approvals: None,
+            data_dir: None,
         }
     }
 
@@ -146,6 +171,8 @@ impl Server {
             user_store: Arc::new(user_store),
             shipper: None,
             audit_log: None,
+            approvals: None,
+            data_dir: None,
         }
     }
 
@@ -165,6 +192,8 @@ impl Server {
             user_store,
             shipper: None,
             audit_log: None,
+            approvals: None,
+            data_dir: None,
         }
     }
 
@@ -186,6 +215,8 @@ impl Server {
             user_store,
             shipper,
             audit_log,
+            approvals: None,
+            data_dir: None,
         }
     }
 
@@ -230,6 +261,15 @@ impl Server {
                 reason: e.to_string(),
             })?;
 
+        let shared = Arc::new(handler::Shared {
+            ledger: Arc::clone(&self.ledger),
+            config: Arc::clone(&self.config),
+            user_store: Arc::clone(&self.user_store),
+            shipper: self.shipper.clone(),
+            audit_log: self.audit_log.clone(),
+            approvals: self.approvals.clone(),
+            data_dir: self.data_dir.clone(),
+        });
         let semaphore = Arc::new(Semaphore::new(self.config.max_connections));
         let ip_buckets: Arc<tokio::sync::Mutex<HashMap<IpAddr, IpBucket>>> =
             Arc::new(tokio::sync::Mutex::new(HashMap::new()));
@@ -355,22 +395,14 @@ impl Server {
             };
 
             let acceptor = acceptor.clone();
-            let ledger = Arc::clone(&self.ledger);
-            let config = Arc::clone(&self.config);
-            let user_store = Arc::clone(&self.user_store);
-            let shipper = self.shipper.clone();
-            let audit_log = self.audit_log.clone();
+            let shared = Arc::clone(&shared);
             let conn_token = shutdown.clone();
 
             tokio::spawn(async move {
                 let _permit = permit;
                 match acceptor.accept(tcp_stream).await {
                     Ok(tls_stream) => {
-                        handler::handle_connection(
-                            tls_stream, ledger, config, user_store, shipper, audit_log, peer_addr,
-                            conn_token,
-                        )
-                        .await;
+                        handler::handle_connection(tls_stream, shared, peer_addr, conn_token).await;
                     }
                     Err(e) => error!(peer = %peer_addr, "TLS handshake failed: {e}"),
                 }

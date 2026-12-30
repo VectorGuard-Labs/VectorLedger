@@ -1,439 +1,425 @@
-//! The four-eyes approval queue.
-
-// `unwrap()` calls in this file are on `Mutex::lock()` (pending index) and
-// on JSON serialisation of ApprovalRecord (which only fails on unmarshalable
-// types — impossible given the struct derives Serialize).  Both are intentional
-// fail-loud patterns where propagating the error would silently corrupt
-// the queue state.
-#![allow(clippy::unwrap_used)]
+//! The approval queue.
+//!
+//! Every state change writes its audit event first; if the audit write fails
+//! the change is not made.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::Utc;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
+use vledger_audit::{AuditEventKind, AuditLog};
 
-use crate::error::FourEyesError;
-use crate::record::{ApprovalRecord, ApprovalStatus};
+use crate::error::ApprovalError;
+use crate::record::{
+    ApprovalRecord, ApprovalStatus, NewRequest, PostedEntry, RequestKind, Signoff,
+};
+
+const PENDING: &str = "pending.jsonl";
+const APPROVED: &str = "approved.jsonl";
+const REJECTED: &str = "rejected.jsonl";
 
 /// Compare two principals case-insensitively, ignoring surrounding whitespace.
 fn same_principal(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
 
-/// Releases an in-flight approval claim when dropped.
-struct ApprovalClaim<'a> {
+/// Releases an in-flight decision claim when dropped.
+struct DecisionClaim<'a> {
     in_flight: &'a Mutex<HashSet<Uuid>>,
     id: Uuid,
 }
 
-impl Drop for ApprovalClaim<'_> {
+impl Drop for DecisionClaim<'_> {
     fn drop(&mut self) {
-        if let Ok(mut set) = self.in_flight.lock() {
-            set.remove(&self.id);
-        }
+        lock(self.in_flight).remove(&self.id);
     }
 }
 
-/// Four-eyes approval queue.  Thread-safe — wrap in `Arc` to share.
-pub struct FourEyesQueue {
-    dir: PathBuf,
-    /// In-memory index of all pending records (rebuilt from disk on open).
-    pending: Mutex<HashMap<Uuid, ApprovalRecord>>,
-    /// Approvals currently being decided.  Claimed atomically before any
-    /// work is done so two approvers cannot both post the same entry.
-    in_flight: Mutex<HashSet<Uuid>>,
-    /// Optional shared audit log — when `Some`, submit/approve/reject each
-    /// write a corresponding `AuditEventKind` entry.
-    audit_log: Option<std::sync::Arc<vledger_audit::AuditLog>>,
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic while holding the lock leaves plain data behind; the on-disk
+    // files remain the source of truth, so recovering the guard is safe.
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-impl FourEyesQueue {
-    /// Open (or create) the queue using files in `queue_dir`.
-    pub fn open(queue_dir: impl AsRef<Path>) -> Result<Self, FourEyesError> {
+/// Result of [`ApprovalQueue::submit`].
+#[derive(Debug)]
+pub struct Submission {
+    pub record: ApprovalRecord,
+    /// False when an earlier request with the same idempotency key and the
+    /// same entries was returned instead of creating a new one.
+    pub created: bool,
+}
+
+/// Durable queue of requests awaiting human approval. Thread-safe; wrap in
+/// `Arc` to share.
+pub struct ApprovalQueue {
+    dir: PathBuf,
+    pending: Mutex<HashMap<Uuid, ApprovalRecord>>,
+    in_flight: Mutex<HashSet<Uuid>>,
+    /// Serializes submissions so two requests with one idempotency key
+    /// cannot both be created.
+    submit_lock: Mutex<()>,
+    audit_log: Arc<AuditLog>,
+}
+
+impl ApprovalQueue {
+    /// Open (or create) the queue in `queue_dir`, recording every action in
+    /// `audit_log`.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the directory or pending file cannot be read.
+    pub fn open(
+        queue_dir: impl AsRef<Path>,
+        audit_log: Arc<AuditLog>,
+    ) -> Result<Self, ApprovalError> {
         let dir = queue_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
-
-        let mut pending = HashMap::new();
-        Self::load_pending(&dir, &mut pending)?;
-
-        info!(dir = %dir.display(), pending = pending.len(), "FourEyesQueue opened");
+        let pending: HashMap<Uuid, ApprovalRecord> = read_records(&dir.join(PENDING))?
+            .into_iter()
+            .map(|r| (r.id, r))
+            .collect();
+        info!(dir = %dir.display(), pending = pending.len(), "Approval queue opened");
         Ok(Self {
             dir,
             pending: Mutex::new(pending),
             in_flight: Mutex::new(HashSet::new()),
-            audit_log: None,
+            submit_lock: Mutex::new(()),
+            audit_log,
         })
     }
 
-    /// Open with a shared audit log so every approval action is recorded.
-    pub fn open_with_audit(
-        queue_dir: impl AsRef<Path>,
-        audit_log: std::sync::Arc<vledger_audit::AuditLog>,
-    ) -> Result<Self, FourEyesError> {
-        let mut q = Self::open(queue_dir)?;
-        q.audit_log = Some(audit_log);
-        Ok(q)
-    }
-
-    // ── Public API ────────────────────────────────────────────────────────
-
-    /// Submit a journal entry for four-eyes approval.
+    /// Submit a request. Resubmitting an idempotency key that is pending or
+    /// approved with the same entries returns that request unchanged.
     ///
-    /// `entry_bytes` is the bincode-serialised `JournalEntry`.
-    /// Returns the `ApprovalRecord` (including its `id`) for tracking.
-    pub fn submit(
-        &self,
-        entry_bytes: &[u8],
-        description: impl Into<String>,
-        domain: impl Into<String>,
-        submitter_id: impl Into<String>,
-    ) -> Result<ApprovalRecord, FourEyesError> {
+    /// # Errors
+    /// [`ApprovalError::IdempotencyConflict`] when the key was used for
+    /// different entries; [`ApprovalError::Invalid`] for an empty request or
+    /// zero required approvals; audit or I/O errors otherwise.
+    pub fn submit(&self, request: NewRequest) -> Result<Submission, ApprovalError> {
+        validate_request(&request)?;
+        let _serialized = lock(&self.submit_lock);
+        if let Some(existing) = self.find_by_key(&request.idempotency_key)? {
+            if existing.entries != request.entries {
+                return Err(ApprovalError::IdempotencyConflict {
+                    key: request.idempotency_key,
+                    existing: existing.id,
+                });
+            }
+            return Ok(Submission {
+                record: existing,
+                created: false,
+            });
+        }
+
         let record = ApprovalRecord {
             id: Uuid::new_v4(),
             status: ApprovalStatus::Pending,
-            submitter_id: submitter_id.into(),
-            approver_id: None,
+            kind: request.kind,
+            requested_by: request.requested_by,
+            agent: request.agent,
+            entries: request.entries,
+            idempotency_key: request.idempotency_key,
+            required_approvals: request.required_approvals,
+            risk: request.risk,
+            approvals: Vec::new(),
+            rejected_by: None,
             reject_reason: None,
             submitted_at: Utc::now(),
             decided_at: None,
-            entry_payload_hex: hex::encode(entry_bytes),
-            description: description.into(),
-            domain: domain.into(),
+            posted: Vec::new(),
         };
+        self.audit_log.append(requested_event(&record))?;
 
-        self.persist_pending(&record)?;
-
-        {
-            let mut pending = self.pending.lock().unwrap();
-            pending.insert(record.id, record.clone());
-        }
-
-        // ── Audit: FourEyesSubmitted ──────────────────────────────────────
-        if let Some(log) = &self.audit_log {
-            let _ = log.append(vledger_audit::AuditEventKind::FourEyesSubmitted {
-                approval_id: record.id,
-                entry_id: record.id, // best proxy without separate entry_id param
-                submitter: record.submitter_id.clone(),
-                domain: record.domain.clone(),
-            });
-        }
-
-        info!(id = %record.id, submitter = %record.submitter_id, "Four-eyes entry submitted");
-        Ok(record)
+        let mut pending = lock(&self.pending);
+        pending.insert(record.id, record.clone());
+        self.write_pending(&pending)?;
+        info!(id = %record.id, requested_by = %record.requested_by, "Approval requested");
+        Ok(Submission {
+            record,
+            created: true,
+        })
     }
 
-    /// Approve a pending entry.
+    /// Record `approver`'s sign-off. When it is the last one required,
+    /// `post_fn` posts the entries and the request becomes approved.
     ///
-    /// `post_fn` is called with the raw entry bytes — the caller should
-    /// deserialise and call `LedgerStore::post_entry`.  Returns the approved
-    /// `ApprovalRecord`.
+    /// Approving a request that is already approved returns it unchanged, so
+    /// a retry after a crash never posts twice.
     ///
-    /// ## Idempotency guard (Fix #8)
-    /// If the process crashes after `post_fn` succeeds but before the atomic
-    /// rename that removes the entry from `pending.jsonl`, a second `approve`
-    /// call on restart would attempt to post the same entry again.  We detect
-    /// this by checking `approved.jsonl` for the `approval_id` before calling
-    /// `post_fn`, and returning the already-approved record without re-posting
-    /// if it is found there.
+    /// # Errors
+    /// [`ApprovalError::SelfApproval`] for the requester,
+    /// [`ApprovalError::DuplicateApprover`] for someone who already signed,
+    /// [`ApprovalError::PostFailed`] when `post_fn` fails (the request stays
+    /// pending and can be approved again), and lookup, audit, or I/O errors.
     pub fn approve<F>(
         &self,
-        approval_id: Uuid,
-        approver_id: impl Into<String>,
+        id: Uuid,
+        approver: &str,
         post_fn: F,
-    ) -> Result<ApprovalRecord, FourEyesError>
+    ) -> Result<ApprovalRecord, ApprovalError>
     where
-        F: FnOnce(&[u8]) -> Result<(), String>,
+        F: FnOnce(&ApprovalRecord) -> Result<Vec<PostedEntry>, String>,
     {
-        let approver_id = approver_id.into();
+        if let Some(done) = find_record(&self.dir.join(APPROVED), id)? {
+            return Ok(done);
+        }
+        let mut record = self.pending_record(id)?;
+        check_decider(&record, approver)?;
+        if record
+            .approvals
+            .iter()
+            .any(|s| same_principal(&s.approver, approver))
+        {
+            return Err(ApprovalError::DuplicateApprover(approver.to_string()));
+        }
+        let _claim = self.claim(id)?;
 
-        // ── Idempotency check ─────────────────────────────────────────────
-        // If a previous approve() call succeeded with post_fn but crashed
-        // before the pending-file rewrite completed, the record already lives
-        // in approved.jsonl.  Return it immediately without re-posting.
-        if let Some(already) = self.find_in_decided("approved", approval_id)? {
-            warn!(id = %approval_id, "approve() called on already-approved entry — returning existing record (idempotent)");
-            return Ok(already);
+        record.approvals.push(Signoff {
+            approver: approver.to_string(),
+            at: Utc::now(),
+        });
+        self.audit_log.append(AuditEventKind::ApprovalGranted {
+            approval_id: id,
+            approver: approver.to_string(),
+            approvals: u8::try_from(record.approvals.len()).unwrap_or(u8::MAX),
+            required_approvals: record.required_approvals,
+        })?;
+
+        if record.approvals_remaining() > 0 {
+            let mut pending = lock(&self.pending);
+            pending.insert(id, record.clone());
+            self.write_pending(&pending)?;
+            info!(%id, %approver, remaining = record.approvals_remaining(), "Approval recorded");
+            return Ok(record);
         }
 
-        let mut record = self.get_pending(approval_id)?;
-
-        if same_principal(&record.submitter_id, &approver_id) {
-            return Err(FourEyesError::SelfApproval(approver_id));
-        }
-
-        let _claim = self.claim(approval_id)?;
-
-        // Decode the entry bytes and post via the provided function
-        let entry_bytes = hex::decode(&record.entry_payload_hex)
-            .map_err(|e| FourEyesError::Serialisation(e.to_string()))?;
-
-        post_fn(&entry_bytes).map_err(FourEyesError::PostFailed)?;
-
+        record.posted = post_fn(&record).map_err(ApprovalError::PostFailed)?;
         record.status = ApprovalStatus::Approved;
-        record.approver_id = Some(approver_id.clone());
         record.decided_at = Some(Utc::now());
-
-        self.persist_decided(&record, "approved")?;
-        self.remove_pending(approval_id)?;
-        self.pending.lock().unwrap().remove(&approval_id);
-
-        // ── Audit: FourEyesApproved ───────────────────────────────────────
-        if let Some(log) = &self.audit_log {
-            let _ = log.append(vledger_audit::AuditEventKind::FourEyesApproved {
-                approval_id,
-                approver: approver_id.clone(),
-            });
-        }
-
-        info!(id = %approval_id, approver = %approver_id, "Four-eyes entry approved");
+        self.finish(&record, APPROVED)?;
+        info!(%id, %approver, "Approval complete; entries posted");
         Ok(record)
     }
 
-    /// Atomically claim an approval for decision.
+    /// Reject a pending request. Nothing is posted.
     ///
-    /// Returns a guard that releases the claim when dropped.  A second
-    /// concurrent approver receives `ApprovalInProgress` instead of posting
-    /// the same entry twice.
-    fn claim(&self, id: Uuid) -> Result<ApprovalClaim<'_>, FourEyesError> {
-        let mut in_flight = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
-        if !in_flight.insert(id) {
-            return Err(FourEyesError::ApprovalInProgress(id));
+    /// # Errors
+    /// [`ApprovalError::SelfApproval`] for the requester,
+    /// [`ApprovalError::Invalid`] for an empty reason, and lookup, audit, or
+    /// I/O errors.
+    pub fn reject(
+        &self,
+        id: Uuid,
+        by: &str,
+        reason: &str,
+    ) -> Result<ApprovalRecord, ApprovalError> {
+        if reason.trim().is_empty() {
+            return Err(ApprovalError::Invalid(
+                "a rejection reason is required".into(),
+            ));
         }
-        Ok(ApprovalClaim {
+        let mut record = self.pending_record(id)?;
+        check_decider(&record, by)?;
+        let _claim = self.claim(id)?;
+
+        self.audit_log.append(AuditEventKind::ApprovalRejected {
+            approval_id: id,
+            rejected_by: by.to_string(),
+            reason: reason.to_string(),
+        })?;
+        record.status = ApprovalStatus::Rejected;
+        record.rejected_by = Some(by.to_string());
+        record.reject_reason = Some(reason.to_string());
+        record.decided_at = Some(Utc::now());
+        self.finish(&record, REJECTED)?;
+        info!(%id, %by, %reason, "Approval rejected");
+        Ok(record)
+    }
+
+    /// Pending requests, oldest first.
+    pub fn list_pending(&self) -> Vec<ApprovalRecord> {
+        let mut records: Vec<ApprovalRecord> = lock(&self.pending).values().cloned().collect();
+        records.sort_by_key(|r| r.submitted_at);
+        records
+    }
+
+    /// Look up a request in any state.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the decided-records files cannot be read.
+    pub fn get(&self, id: Uuid) -> Result<Option<ApprovalRecord>, ApprovalError> {
+        if let Some(record) = lock(&self.pending).get(&id) {
+            return Ok(Some(record.clone()));
+        }
+        if let Some(record) = find_record(&self.dir.join(APPROVED), id)? {
+            return Ok(Some(record));
+        }
+        find_record(&self.dir.join(REJECTED), id)
+    }
+
+    fn pending_record(&self, id: Uuid) -> Result<ApprovalRecord, ApprovalError> {
+        if let Some(record) = lock(&self.pending).get(&id) {
+            return Ok(record.clone());
+        }
+        match self.get(id)? {
+            Some(record) => Err(ApprovalError::NotPending(id, record.status.to_string())),
+            None => Err(ApprovalError::NotFound(id)),
+        }
+    }
+
+    fn claim(&self, id: Uuid) -> Result<DecisionClaim<'_>, ApprovalError> {
+        if !lock(&self.in_flight).insert(id) {
+            return Err(ApprovalError::ApprovalInProgress(id));
+        }
+        Ok(DecisionClaim {
             in_flight: &self.in_flight,
             id,
         })
     }
 
-    /// Reject a pending entry.  The entry is NOT posted to the ledger.
-    pub fn reject(
-        &self,
-        approval_id: Uuid,
-        approver_id: impl Into<String>,
-        reason: impl Into<String>,
-    ) -> Result<ApprovalRecord, FourEyesError> {
-        let approver_id = approver_id.into();
-        let reason = reason.into();
-
-        let mut record = self.get_pending(approval_id)?;
-
-        if same_principal(&record.submitter_id, &approver_id) {
-            return Err(FourEyesError::SelfApproval(approver_id));
+    fn find_by_key(&self, key: &str) -> Result<Option<ApprovalRecord>, ApprovalError> {
+        let pending = lock(&self.pending);
+        if let Some(record) = pending.values().find(|r| r.idempotency_key == key) {
+            return Ok(Some(record.clone()));
         }
-
-        record.status = ApprovalStatus::Rejected;
-        record.approver_id = Some(approver_id.clone());
-        record.reject_reason = Some(reason.clone());
-        record.decided_at = Some(Utc::now());
-
-        self.persist_decided(&record, "rejected")?;
-        self.remove_pending(approval_id)?;
-        self.pending.lock().unwrap().remove(&approval_id);
-
-        // ── Audit: FourEyesRejected ───────────────────────────────────────
-        if let Some(log) = &self.audit_log {
-            let _ = log.append(vledger_audit::AuditEventKind::FourEyesRejected {
-                approval_id,
-                approver: approver_id.clone(),
-                reason: reason.clone(),
-            });
-        }
-
-        info!(id = %approval_id, approver = %approver_id, reason = %reason,
-              "Four-eyes entry rejected");
-        Ok(record)
+        drop(pending);
+        Ok(read_records(&self.dir.join(APPROVED))?
+            .into_iter()
+            .find(|r| r.idempotency_key == key))
     }
 
-    /// List all currently pending approval requests.
-    pub fn list_pending(&self) -> Vec<ApprovalRecord> {
-        self.pending.lock().unwrap().values().cloned().collect()
+    /// Append a decided record and drop it from the pending set.
+    fn finish(&self, record: &ApprovalRecord, file: &str) -> Result<(), ApprovalError> {
+        append_record(&self.dir.join(file), record)?;
+        let mut pending = lock(&self.pending);
+        pending.remove(&record.id);
+        self.write_pending(&pending)
     }
 
-    /// Get a single approval record by ID (pending only).
-    pub fn get(&self, id: Uuid) -> Option<ApprovalRecord> {
-        self.pending.lock().unwrap().get(&id).cloned()
-    }
-
-    // ── Persistence helpers ───────────────────────────────────────────────
-
-    /// Append a new pending record to `pending.jsonl`.
-    ///
-    /// Fix #8: permissions are set to 0o600 before any content is written so
-    /// there is no window where a newly-created file is world-readable.
-    fn persist_pending(&self, record: &ApprovalRecord) -> Result<(), FourEyesError> {
-        let path = self.dir.join("pending.jsonl");
-        // Create the file if absent so we can set permissions before writing.
-        if !path.exists() {
-            std::fs::File::create(&path)?;
-            set_mode_600(&path);
+    /// Atomically replace the pending file with `pending`.
+    fn write_pending(&self, pending: &HashMap<Uuid, ApprovalRecord>) -> Result<(), ApprovalError> {
+        let path = self.dir.join(PENDING);
+        let tmp_path = self.dir.join(format!("{PENDING}.tmp"));
+        let mut tmp = create_private(&tmp_path)?;
+        for record in pending.values() {
+            writeln!(tmp, "{}", to_line(record)?)?;
         }
-        let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
-        let line = serde_json::to_string(record)
-            .map_err(|e| FourEyesError::Serialisation(e.to_string()))?;
-        writeln!(f, "{line}")?;
-        f.sync_all()?;
-        Ok(())
-    }
-
-    /// Append a decided record to `approved.jsonl` or `rejected.jsonl`.
-    ///
-    /// Fix #8: same pre-creation permission pattern as `persist_pending`.
-    fn persist_decided(&self, record: &ApprovalRecord, kind: &str) -> Result<(), FourEyesError> {
-        let path = self.dir.join(format!("{kind}.jsonl"));
-        if !path.exists() {
-            std::fs::File::create(&path)?;
-            set_mode_600(&path);
-        }
-        let mut f = OpenOptions::new().create(true).append(true).open(&path)?;
-        let line = serde_json::to_string(record)
-            .map_err(|e| FourEyesError::Serialisation(e.to_string()))?;
-        writeln!(f, "{line}")?;
-        f.sync_all()?;
-        Ok(())
-    }
-
-    /// Rewrite `pending.jsonl` with the given record removed.
-    ///
-    /// Fix #8: permissions are set on the tmp file immediately after creation
-    /// (before any data is written) so the file is never readable by
-    /// group/other users even for the brief window before the atomic rename.
-    fn remove_pending(&self, id: Uuid) -> Result<(), FourEyesError> {
-        let path = self.dir.join("pending.jsonl");
-        if !path.exists() {
-            return Ok(());
-        }
-
-        let file = File::open(&path)?;
-        let reader = BufReader::new(file);
-        let mut kept = Vec::new();
-
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<ApprovalRecord>(&line) {
-                Ok(r) if r.id == id => {
-                    debug!(id = %id, "Removing from pending.jsonl");
-                }
-                Ok(_) | Err(_) => kept.push(line),
-            }
-        }
-
-        let tmp_path = self.dir.join("pending.jsonl.tmp");
-        {
-            // Create the tmp file first, set 0o600 before writing any content,
-            // then write — eliminates the window where the file exists with
-            // default umask permissions (Fix #8).
-            let tmp_file = File::create(&tmp_path)?;
-            set_mode_600(&tmp_path);
-            drop(tmp_file);
-
-            let mut tmp = OpenOptions::new().write(true).open(&tmp_path)?;
-            for line in &kept {
-                writeln!(tmp, "{line}")?;
-            }
-            tmp.sync_all()?;
-        }
-        // Atomic rename — on Unix this is guaranteed to be crash-safe: either
-        // the old file survives or the new one replaces it, never a partial
-        // state.
+        tmp.sync_all()?;
         std::fs::rename(&tmp_path, &path)?;
         Ok(())
     }
+}
 
-    /// Load all pending records from disk into the in-memory map.
-    fn load_pending(
-        dir: &Path,
-        pending: &mut HashMap<Uuid, ApprovalRecord>,
-    ) -> Result<(), FourEyesError> {
-        let path = dir.join("pending.jsonl");
-        if !path.exists() {
-            return Ok(());
-        }
-
-        let file = File::open(&path)?;
-        let reader = BufReader::new(file);
-
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<ApprovalRecord>(&line) {
-                Ok(r) => {
-                    pending.insert(r.id, r);
-                }
-                Err(e) => warn!("Skipping malformed pending record: {e}"),
-            }
-        }
-        Ok(())
+fn validate_request(request: &NewRequest) -> Result<(), ApprovalError> {
+    if request.entries.is_empty() {
+        return Err(ApprovalError::Invalid(
+            "a request needs at least one entry".into(),
+        ));
     }
-
-    fn get_pending(&self, id: Uuid) -> Result<ApprovalRecord, FourEyesError> {
-        self.pending
-            .lock()
-            .unwrap()
-            .get(&id)
-            .cloned()
-            .ok_or(FourEyesError::NotFound(id))
+    if request.required_approvals == 0 {
+        return Err(ApprovalError::Invalid(
+            "at least one approval must be required".into(),
+        ));
     }
-
-    /// Search `<kind>.jsonl` (e.g. "approved", "rejected") for a record with
-    /// the given `id`.  Returns `Ok(None)` if the file does not exist or the
-    /// record is not present.
-    ///
-    /// Used by the idempotency guard in `approve` (Fix #8).
-    fn find_in_decided(
-        &self,
-        kind: &str,
-        id: Uuid,
-    ) -> Result<Option<ApprovalRecord>, FourEyesError> {
-        let path = self.dir.join(format!("{kind}.jsonl"));
-        if !path.exists() {
-            return Ok(None);
-        }
-
-        let file = File::open(&path)?;
-        let reader = BufReader::new(file);
-        for line in reader.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Ok(r) = serde_json::from_str::<ApprovalRecord>(&line) {
-                if r.id == id {
-                    return Ok(Some(r));
-                }
-            }
-        }
-        Ok(None)
+    if request.idempotency_key.trim().is_empty() {
+        return Err(ApprovalError::Invalid(
+            "an idempotency key is required".into(),
+        ));
     }
-} // impl FourEyesQueue
+    if request.requested_by.trim().is_empty() {
+        return Err(ApprovalError::Invalid(
+            "the requesting user is unknown".into(),
+        ));
+    }
+    Ok(())
+}
 
-// ── File permission helper (Fix #5) ──────────────────────────────────────────
+fn check_decider(record: &ApprovalRecord, decider: &str) -> Result<(), ApprovalError> {
+    if decider.trim().is_empty() || same_principal(&record.requested_by, decider) {
+        return Err(ApprovalError::SelfApproval(decider.to_string()));
+    }
+    Ok(())
+}
 
-/// Set UNIX file permissions to 0o600 (owner read/write only).
-///
-/// Applied to every foureyes JSONL file on open/create so that journal entry
-/// payloads — which constitute sensitive financial data — are never readable
-/// by group or other users.
-///
-/// On non-Unix platforms this is a no-op; Windows relies on ACLs scoped to
-/// the data directory.
-fn set_mode_600(path: &std::path::Path) {
+fn requested_event(record: &ApprovalRecord) -> AuditEventKind {
+    AuditEventKind::ApprovalRequested {
+        approval_id: record.id,
+        request_kind: record.kind.name().to_string(),
+        requested_by: record.requested_by.clone(),
+        agent_session: record.agent.as_ref().map(|a| a.session_id.clone()),
+        agent_client: record.agent.as_ref().map(|a| a.client_name.clone()),
+        entry_count: record.entries.len(),
+        amount_sum: record.amount_sum(),
+        currency: record.currency().to_string(),
+        domain: record.domain().to_string(),
+        required_approvals: record.required_approvals,
+        risk: record.risk.clone(),
+        idempotency_key: record.idempotency_key.clone(),
+        corrects_entry_id: match &record.kind {
+            RequestKind::Correction {
+                original_entry_id, ..
+            } => Some(*original_entry_id),
+            RequestKind::Entry => None,
+        },
+        reason: match &record.kind {
+            RequestKind::Correction { reason, .. } => Some(reason.clone()),
+            RequestKind::Entry => None,
+        },
+    }
+}
+
+fn to_line(record: &ApprovalRecord) -> Result<String, ApprovalError> {
+    serde_json::to_string(record).map_err(|e| ApprovalError::Serialisation(e.to_string()))
+}
+
+fn append_record(path: &Path, record: &ApprovalRecord) -> Result<(), ApprovalError> {
+    if !path.exists() {
+        drop(create_private(path)?);
+    }
+    let mut file = OpenOptions::new().append(true).open(path)?;
+    writeln!(file, "{}", to_line(record)?)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn read_records(path: &Path) -> Result<Vec<ApprovalRecord>, ApprovalError> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let mut records = Vec::new();
+    for line in BufReader::new(File::open(path)?).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<ApprovalRecord>(&line) {
+            Ok(record) => records.push(record),
+            Err(e) => warn!(path = %path.display(), "Skipping unreadable approval record: {e}"),
+        }
+    }
+    Ok(records)
+}
+
+fn find_record(path: &Path, id: Uuid) -> Result<Option<ApprovalRecord>, ApprovalError> {
+    Ok(read_records(path)?.into_iter().find(|r| r.id == id))
+}
+
+/// Create (truncate) a file readable only by its owner. Approval records hold
+/// financial data.
+fn create_private(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
+    options.open(path)
 }

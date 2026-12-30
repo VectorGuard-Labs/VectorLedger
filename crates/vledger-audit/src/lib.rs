@@ -26,9 +26,10 @@
 //! | `KeyRotated`         | HSM key rotation completed                    |
 //! | `ReplicationEvent`   | WAL record shipped / received                 |
 //! | `AuthEvent`          | Login attempt (success or failure)            |
-//! | `FourEyesSubmitted`  | Entry submitted for four-eyes approval        |
-//! | `FourEyesApproved`   | Entry approved by second approver             |
-//! | `FourEyesRejected`   | Entry rejected by second approver             |
+//! | `ApprovalRequested`  | Entries submitted for human approval          |
+//! | `ApprovalGranted`    | An approver signed off on a request           |
+//! | `ApprovalRejected`   | A request was rejected; nothing was posted    |
+//! | `ApprovedEntryPosted`| An approved entry was committed               |
 //! | `BackupCreated`      | Snapshot backup created                       |
 //! | `KeyRotationStarted` | Key rotation process initiated                |
 

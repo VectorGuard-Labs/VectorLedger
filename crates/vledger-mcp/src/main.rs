@@ -11,14 +11,12 @@
 //! Options:
 //!   --data-dir  <PATH>      VectorLedger data directory [default: ./vledger-data]
 //!   --bind      <ADDR>      Listen address [default: 127.0.0.1:3000]
-//!   --username  <USER>      Auth username [env: VLEDGER_CLI_USER]
-//!   --password  <PASS>      Auth password [env: VLEDGER_CLI_PASSWORD]
 //!   --log-level <LEVEL>     Tracing filter [default: info]
 //! ```
 //!
-//! ## Environment variables
-//! - `VLEDGER_CLI_USER`     — username (overridden by --username)
-//! - `VLEDGER_CLI_PASSWORD` — password (overridden by --password)
+//! The server holds no credentials of its own. Each MCP client logs in as a
+//! VectorLedger user with an `Authorization: Basic` header on `initialize`,
+//! and every tool call runs as that user.
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -46,17 +44,6 @@ struct Cli {
     #[arg(long, default_value = "127.0.0.1:3000")]
     bind: String,
 
-    /// Username for authenticating against the ledger's user store.
-    /// Falls back to the VLEDGER_CLI_USER environment variable.
-    #[arg(long)]
-    username: Option<String>,
-
-    /// Password for authentication.
-    /// Falls back to the VLEDGER_CLI_PASSWORD environment variable.
-    /// Prompted interactively if both are absent.
-    #[arg(long)]
-    password: Option<String>,
-
     /// Tracing log level filter (e.g. "info", "debug", "vledger_mcp=debug").
     #[arg(long, default_value = "info")]
     log_level: String,
@@ -82,15 +69,6 @@ async fn main() -> Result<()> {
         );
     }
 
-    let username = cli
-        .username
-        .or_else(|| std::env::var("VLEDGER_CLI_USER").ok())
-        .unwrap_or_else(|| "admin".to_string());
-    let password = cli
-        .password
-        .or_else(|| std::env::var("VLEDGER_CLI_PASSWORD").ok())
-        .unwrap_or_default();
-
     let shutdown = shutdown_token();
     let initial_license = LicenseStore::load_or_free(&cli.data_dir);
     let monitor = LicenseMonitor::start(&cli.data_dir, initial_license, shutdown.clone());
@@ -108,8 +86,6 @@ async fn main() -> Result<()> {
         move |token, license| {
             let data_dir = task_data_dir.clone();
             let bind = task_bind.clone();
-            let username = username.clone();
-            let password = password.clone();
             async move {
                 let catalog_dir = data_dir.join("catalog");
                 let user_store = Arc::new(
@@ -122,11 +98,10 @@ async fn main() -> Result<()> {
                 ));
                 let config = McpConfig {
                     bind: bind.clone(),
-                    username,
-                    password,
-                    monthly_limit: mcp_limit(&license),
+                    license: license.clone(),
                     data_dir,
-                    session_timeout_secs: 30 * 60,
+                    session_timeout_secs: vledger_mcp::SESSION_IDLE_TIMEOUT_SECS,
+                    session_max_age_secs: vledger_mcp::SESSION_MAX_AGE_SECS,
                 };
 
                 info!(
@@ -142,15 +117,6 @@ async fn main() -> Result<()> {
     .await;
 
     Ok(())
-}
-
-fn mcp_limit(license: &LicenseStore) -> u64 {
-    match license.tier {
-        vledger_license::LicenseTier::Starter => vledger_mcp::LIMIT_STARTER,
-        vledger_license::LicenseTier::Growth => vledger_mcp::LIMIT_GROWTH,
-        vledger_license::LicenseTier::Enterprise => vledger_mcp::LIMIT_UNLIMITED,
-        vledger_license::LicenseTier::Free => vledger_mcp::LIMIT_STARTER,
-    }
 }
 
 /// Create a cancellation token that fires on Ctrl-C or, on Unix, SIGTERM.

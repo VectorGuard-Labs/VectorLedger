@@ -15,10 +15,12 @@
 use hex;
 use uuid::Uuid;
 use vledger_crypto::merkle::{merkle_proof, merkle_root};
-use vledger_ledger::{Account, AccountType, Amount, JournalEntryBuilder, LedgerStore};
+use vledger_ledger::{
+    Account, AccountType, Amount, JournalEntry, JournalEntryBuilder, LedgerStore,
+};
 
 use crate::error::SqlError;
-use crate::planner::{AccountSpec, AggFn, EntryFilter, EntrySpec, LogicalPlan};
+use crate::planner::{AccountSpec, AggFn, EntryFilter, EntrySpec, LogicalPlan, PreparedEntry};
 use crate::result::{LeafProof, MerkleProof, ProofStep, QueryResult, Row, Value};
 use crate::scope::AccessScope;
 
@@ -1311,6 +1313,43 @@ impl<'a> Executor<'a> {
     // ── INSERT INTO ledger ────────────────────────────────────────────────
 
     fn exec_post_entry(&mut self, spec: EntrySpec) -> Result<QueryResult, SqlError> {
+        self.post_spec(spec, None)
+    }
+
+    /// Check an entry without posting it: resolve its accounts, apply the
+    /// tenant scope, and run every ledger validation except the four-eyes
+    /// approver check, which the approval workflow satisfies later.
+    ///
+    /// # Errors
+    /// Returns the error posting would return for the same entry now.
+    pub fn prepare_entry(&self, spec: &EntrySpec) -> Result<PreparedEntry, SqlError> {
+        let mut entry = self.build_entry(spec)?;
+        let four_eyes = entry.lines.iter().any(|line| {
+            self.ledger
+                .get_account(&line.account_id)
+                .is_some_and(|acct| acct.require_four_eyes)
+        });
+        entry.approved_by = Some(String::from("pending-approval"));
+        let already_posted = self.ledger.validate_entry(&entry)?;
+        Ok(PreparedEntry {
+            four_eyes,
+            already_posted,
+        })
+    }
+
+    /// Post an entry from a fully approved request, recording its approvers.
+    ///
+    /// # Errors
+    /// Returns any validation or storage error from the ledger.
+    pub fn post_approved(
+        &mut self,
+        spec: EntrySpec,
+        approved_by: &str,
+    ) -> Result<QueryResult, SqlError> {
+        self.post_spec(spec, Some(approved_by.to_string()))
+    }
+
+    fn build_entry(&self, spec: &EntrySpec) -> Result<JournalEntry, SqlError> {
         let debit_id = self.resolve_account(&spec.debit_account)?;
         let credit_id = self.resolve_account(&spec.credit_account)?;
 
@@ -1336,8 +1375,19 @@ impl<'a> Executor<'a> {
         if let Some(k) = &spec.idempotency_key {
             builder = builder.idempotency_key(k);
         }
+        if let Some(m) = &spec.metadata {
+            builder = builder.metadata(m);
+        }
+        Ok(builder.build())
+    }
 
-        let entry = builder.build();
+    fn post_spec(
+        &mut self,
+        spec: EntrySpec,
+        approved_by: Option<String>,
+    ) -> Result<QueryResult, SqlError> {
+        let mut entry = self.build_entry(&spec)?;
+        entry.approved_by = approved_by;
         let seq = self.ledger.post_entry(entry)?;
 
         // For the response we need the entry id and domain. Fetch from SQLite.

@@ -1,26 +1,41 @@
-//! Four-eyes error types.
+//! Approval queue error types.
 use thiserror::Error;
 use uuid::Uuid;
 
 #[derive(Debug, Error)]
-pub enum FourEyesError {
-    #[error("I/O error: {0}")]
+pub enum ApprovalError {
+    #[error("I/O error in the approval queue: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("Approval {0} not found")]
+    #[error("Approval request {0} not found")]
     NotFound(Uuid),
 
-    #[error("Approval {0} is not pending (current status: {1})")]
+    #[error("Approval request {0} is not pending (status: {1})")]
     NotPending(Uuid, String),
 
-    #[error("Self-approval is not permitted (submitter and approver are both '{0}')")]
+    #[error("'{0}' requested this entry and cannot approve or reject it")]
     SelfApproval(String),
 
-    #[error("Ledger post failed: {0}")]
+    #[error("'{0}' has already approved this request; a different approver is required")]
+    DuplicateApprover(String),
+
+    #[error("Posting the approved entries failed; the request is still pending: {0}")]
     PostFailed(String),
 
-    #[error("Approval {0} is already being decided by another approver")]
+    #[error("Approval request {0} is already being decided by another approver")]
     ApprovalInProgress(Uuid),
+
+    #[error(
+        "Idempotency key '{key}' was already used for request {existing} with different \
+         entries. Use a new key for a different entry."
+    )]
+    IdempotencyConflict { key: String, existing: Uuid },
+
+    #[error("Invalid approval request: {0}")]
+    Invalid(String),
+
+    #[error("Could not write the audit record, so nothing was changed: {0}")]
+    Audit(#[from] vledger_audit::AuditError),
 
     #[error("Serialisation error: {0}")]
     Serialisation(String),

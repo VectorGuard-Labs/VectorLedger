@@ -48,9 +48,14 @@ use vledger_sql::{
     AccessScope,
 };
 
+use crate::approvals::{Actor, ApprovalService, CorrectionRequest};
 use crate::auth::{check_plan_privilege, Session, UserStore};
 use crate::config::ServerConfig;
-use crate::protocol::{AdminCommand, Request, Response};
+use crate::evidence;
+use crate::protocol::{AdminCommand, ApprovalCommand, EvidenceCommand, Request, Response};
+use vledger_foureyes::{AgentContext, ApprovalRecord, ApprovalStatus, RequestKind, Submission};
+use vledger_ledger::LedgerError;
+use vledger_sql::SqlError;
 
 /// Maximum number of failed authentication attempts allowed on a single
 /// connection before the connection is forcibly closed.
@@ -77,16 +82,31 @@ const AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// (Fix #6).  Long-running sessions that go silent for longer than this are
 /// reaped so they don't hold resources indefinitely.
 const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// State shared by every connection handler.
+pub struct Shared {
+    pub ledger: Arc<RwLock<LedgerStore>>,
+    pub config: Arc<ServerConfig>,
+    pub user_store: Arc<UserStore>,
+    pub shipper: Option<Arc<vledger_replication::WalShipper>>,
+    pub audit_log: Option<Arc<vledger_audit::AuditLog>>,
+    /// Approval queue; `None` when the server runs without an audit log.
+    pub approvals: Option<Arc<ApprovalService>>,
+    /// Data directory for audit-log and compliance evidence.
+    pub data_dir: Option<std::path::PathBuf>,
+}
+
 pub async fn handle_connection(
     stream: TlsStream<TcpStream>,
-    ledger: Arc<RwLock<LedgerStore>>,
-    config: Arc<ServerConfig>,
-    user_store: Arc<UserStore>,
-    shipper: Option<Arc<vledger_replication::WalShipper>>,
-    audit_log: Option<Arc<vledger_audit::AuditLog>>,
+    shared: Arc<Shared>,
     peer_addr: std::net::SocketAddr,
     shutdown: CancellationToken,
 ) {
+    let Shared {
+        config,
+        user_store,
+        audit_log,
+        ..
+    } = &*shared;
     // Task #5: the require_auth=false path only exists in dev-no-auth builds.
     // In a default (production) build this warning and the anonymous-session
     // branch below are compiled out entirely, making it impossible to
@@ -115,6 +135,9 @@ pub async fn handle_connection(
     let (reader_half, mut writer_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader_half);
     let mut session: Option<Session> = None;
+    // Set when an MCP server authenticates for an AI agent. Such connections
+    // may read and prepare entries but never write with SQL or decide approvals.
+    let mut agent: Option<AgentContext> = None;
     // Fix #3: track consecutive auth failures on this connection so we can
     // close it after MAX_AUTH_ATTEMPTS_PER_CONN without waiting for the
     // per-username lockout to kick in.  Once the connection is authenticated
@@ -272,6 +295,7 @@ pub async fn handle_connection(
                     break;
                 }
                 Ok(s) => {
+                    agent = req.auth.as_ref().and_then(|a| a.agent.clone());
                     // ── Audit: auth success ───────────────────────────────
                     if let Some(log) = &audit_log {
                         let _ = log.append(vledger_audit::AuditEventKind::AuthEvent {
@@ -283,7 +307,7 @@ pub async fn handle_connection(
                     let token = s.token.clone();
                     let role = s.role.to_string();
                     session = Some(s);
-                    if req.sql.is_none() {
+                    if req.sql.is_none() && req.approval.is_none() && req.evidence.is_none() {
                         send(&mut writer_half, Response::auth_ok(token, role)).await;
                         continue;
                     }
@@ -316,7 +340,23 @@ pub async fn handle_connection(
                 .await;
                 continue;
             }
-            let resp = execute_admin(admin_cmd, &user_store).await;
+            let resp = execute_admin(admin_cmd, user_store).await;
+            send(&mut writer_half, resp).await;
+            continue;
+        }
+
+        // ── Evidence (proofs, compliance, audit log) ──────────────────────
+        if let Some(cmd) = req.evidence {
+            let sess = session.as_ref().unwrap();
+            let resp = execute_evidence(cmd, sess, agent.as_ref(), &shared).await;
+            send(&mut writer_half, resp).await;
+            continue;
+        }
+
+        // ── Approval workflow ─────────────────────────────────────────────
+        if let Some(cmd) = req.approval {
+            let sess = session.as_ref().unwrap();
+            let resp = execute_approval(cmd, sess, agent.as_ref(), &shared).await;
             send(&mut writer_half, resp).await;
             continue;
         }
@@ -337,18 +377,14 @@ pub async fn handle_connection(
         };
 
         let sess = session.as_ref().unwrap();
-        let response = execute_sql(
-            sql,
-            req.with_proof,
-            &ledger,
-            &config,
-            sess,
-            &user_store,
-            &shipper,
-            &audit_log,
-            peer_addr,
-        )
-        .await;
+        let response = if agent.is_some() {
+            match agent_sql_refusal(sql) {
+                Some(refusal) => refusal,
+                None => execute_sql(sql, req.with_proof, sess, &shared).await,
+            }
+        } else {
+            execute_sql(sql, req.with_proof, sess, &shared).await
+        };
         send(&mut writer_half, response).await;
     }
 
@@ -359,17 +395,31 @@ pub async fn handle_connection(
     );
 }
 
-async fn execute_sql(
-    sql: &str,
-    with_proof: bool,
-    ledger: &Arc<RwLock<LedgerStore>>,
-    config: &Arc<ServerConfig>,
-    session: &Session,
-    user_store: &Arc<UserStore>,
-    shipper: &Option<Arc<vledger_replication::WalShipper>>,
-    audit_log: &Option<Arc<vledger_audit::AuditLog>>,
-    _peer_addr: std::net::SocketAddr,
-) -> Response {
+/// Refuse a write statement from an AI agent connection. Agents prepare
+/// entries with the approval workflow instead.
+fn agent_sql_refusal(sql: &str) -> Option<Response> {
+    let plan = parse_one(sql)
+        .ok()
+        .and_then(|stmt| LogicalPlanBuilder::plan(stmt).ok())?;
+    if plan.is_read_only() {
+        return None;
+    }
+    Some(Response::err(
+        "Permission denied: AI agent sessions are read-only. Use prepare_entry to request \
+         an entry; a person approves it with `vledger approval approve`.",
+    ))
+}
+
+async fn execute_sql(sql: &str, with_proof: bool, session: &Session, shared: &Shared) -> Response {
+    let Shared {
+        ledger,
+        config,
+        user_store,
+        shipper,
+        audit_log,
+        approvals,
+        ..
+    } = shared;
     let start = std::time::Instant::now();
 
     let stmt = match parse_one(sql) {
@@ -401,6 +451,10 @@ async fn execute_sql(
     };
 
     let is_post_entry = matches!(plan, LogicalPlan::PostEntry(_));
+    let post_spec = match &plan {
+        LogicalPlan::PostEntry(spec) => Some(spec.clone()),
+        _ => None,
+    };
     let is_write = matches!(
         plan,
         LogicalPlan::PostEntry(_) | LogicalPlan::CreateAccount(_)
@@ -495,6 +549,12 @@ async fn execute_sql(
                     qr.message,
                 )
             }
+            Err(SqlError::Ledger(LedgerError::FourEyesRequired)) => match (post_spec, approvals) {
+                (Some(spec), Some(service)) => {
+                    queue_four_eyes_entry(spec, session, shared, service).await
+                }
+                _ => Response::err(LedgerError::FourEyesRequired.to_string()),
+            },
             Err(e) => Response::err(e.to_string()),
         }
     } else {
@@ -533,6 +593,226 @@ async fn execute_sql(
             Err(e) => Response::err(e.to_string()),
         }
     }
+}
+
+/// Queue an SQL insert that touched a four-eyes account, instead of failing it.
+async fn queue_four_eyes_entry(
+    spec: vledger_sql::planner::EntrySpec,
+    session: &Session,
+    shared: &Shared,
+    service: &ApprovalService,
+) -> Response {
+    let actor = actor_for(session, None, shared);
+    let key = spec
+        .idempotency_key
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let mut guard = shared.ledger.write().await;
+    match service.prepare(&mut guard, &actor, RequestKind::Entry, vec![spec], &key) {
+        Ok(sub) => {
+            let id = sub.record.id;
+            Response::approval(
+                format!(
+                    "This entry touches a four-eyes account and was not posted. Approval \
+                     request {id} was created; another operator must run \
+                     `vledger approval approve {id}`."
+                ),
+                record_json(&sub.record),
+            )
+        }
+        Err(e) => Response::err(format!("Four-eyes approval request failed: {e}")),
+    }
+}
+
+fn actor_for(session: &Session, agent: Option<&AgentContext>, shared: &Shared) -> Actor {
+    let actor = Actor {
+        username: session.username.clone(),
+        role: session.role,
+        scope: AccessScope::from_option(shared.user_store.domain_filter(&session.username)),
+        agent: None,
+    };
+    match agent {
+        Some(a) => actor.via_agent(a.clone()),
+        None => actor,
+    }
+}
+
+fn record_json(record: &ApprovalRecord) -> serde_json::Value {
+    serde_json::to_value(record).unwrap_or(serde_json::Value::Null)
+}
+
+/// Run an evidence command as `session` (acting through `agent`, if set).
+/// Audit-log and compliance work reads files, so it runs on the blocking pool.
+async fn execute_evidence(
+    cmd: EvidenceCommand,
+    session: &Session,
+    agent: Option<&AgentContext>,
+    shared: &Shared,
+) -> Response {
+    let actor = actor_for(session, agent, shared);
+    let result: anyhow::Result<serde_json::Value> = match cmd {
+        EvidenceCommand::InclusionProof {
+            sequence,
+            from_seq,
+            to_seq,
+        } => {
+            let guard = shared.ledger.read().await;
+            evidence::inclusion_proof(&guard, &actor.scope, sequence, from_seq, to_seq)
+                .and_then(|proof| Ok(serde_json::to_value(proof)?))
+        }
+        EvidenceCommand::ComplianceCheck { standard, from, to } => {
+            run_on_data_dir(shared, move |dir| {
+                let report = evidence::compliance_check(dir, &actor, &standard, from, to)?;
+                Ok(serde_json::to_value(report)?)
+            })
+            .await
+        }
+        EvidenceCommand::AuditLog { query } => {
+            run_on_data_dir(shared, move |dir| {
+                Ok(serde_json::to_value(evidence::audit_log(
+                    dir, &actor, &query,
+                )?)?)
+            })
+            .await
+        }
+    };
+    match result {
+        Ok(value) => Response::evidence(value),
+        Err(e) => Response::err(e.to_string()),
+    }
+}
+
+async fn run_on_data_dir<F>(shared: &Shared, work: F) -> anyhow::Result<serde_json::Value>
+where
+    F: FnOnce(&std::path::Path) -> anyhow::Result<serde_json::Value> + Send + 'static,
+{
+    let Some(dir) = shared.data_dir.clone() else {
+        anyhow::bail!("This server was started without a data directory, so it has no evidence.");
+    };
+    tokio::task::spawn_blocking(move || work(&dir))
+        .await
+        .map_err(|e| anyhow::anyhow!("evidence task failed: {e}"))?
+}
+
+/// Run an approval command for `session` (acting through `agent`, if set).
+async fn execute_approval(
+    cmd: ApprovalCommand,
+    session: &Session,
+    agent: Option<&AgentContext>,
+    shared: &Shared,
+) -> Response {
+    let Some(service) = &shared.approvals else {
+        return Response::err(
+            "The approval queue is unavailable: this server was started without an audit log.",
+        );
+    };
+    let actor = actor_for(session, agent, shared);
+    let result: anyhow::Result<(String, serde_json::Value)> = match cmd {
+        ApprovalCommand::PrepareEntry {
+            entry,
+            idempotency_key,
+        } => {
+            let mut guard = shared.ledger.write().await;
+            service
+                .prepare(
+                    &mut guard,
+                    &actor,
+                    RequestKind::Entry,
+                    vec![entry],
+                    &idempotency_key,
+                )
+                .map(submission_reply)
+        }
+        ApprovalCommand::RequestCorrection {
+            sequence,
+            correct_amount_minor_units,
+            reason,
+        } => {
+            let request = CorrectionRequest {
+                sequence,
+                correct_amount: correct_amount_minor_units,
+                reason,
+            };
+            let mut guard = shared.ledger.write().await;
+            service
+                .prepare_correction(&mut guard, &actor, &request)
+                .map(submission_reply)
+        }
+        ApprovalCommand::List => {
+            let pending = service.list_pending(&actor);
+            let message = format!("{} pending approval request(s)", pending.len());
+            Ok((message, serde_json::to_value(&pending).unwrap_or_default()))
+        }
+        ApprovalCommand::Show { id } => service
+            .get(&actor, id)
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r.ok_or_else(|| anyhow::anyhow!("Approval request {id} not found")))
+            .map(|r| {
+                (
+                    format!("Approval request {id}: {}", r.status),
+                    record_json(&r),
+                )
+            }),
+        ApprovalCommand::Approve { id } => approve_and_ship(service, &actor, id, shared).await,
+        ApprovalCommand::Reject { id, reason } => service
+            .reject(&actor, id, &reason)
+            .map(|r| (format!("Approval request {id} rejected"), record_json(&r))),
+    };
+    match result {
+        Ok((message, value)) => Response::approval(message, value),
+        Err(e) => Response::err(e.to_string()),
+    }
+}
+
+fn submission_reply(sub: Submission) -> (String, serde_json::Value) {
+    let id = sub.record.id;
+    let message = if sub.created {
+        format!(
+            "Approval request {id} created; it needs {} approver(s) ({}). Nothing is posted \
+             until then.",
+            sub.record.required_approvals, sub.record.risk
+        )
+    } else {
+        format!("Approval request {id} already exists for this idempotency key")
+    };
+    (message, record_json(&sub.record))
+}
+
+/// Approve under the write lock, then ship any posted entries to replicas.
+async fn approve_and_ship(
+    service: &ApprovalService,
+    actor: &Actor,
+    id: uuid::Uuid,
+    shared: &Shared,
+) -> anyhow::Result<(String, serde_json::Value)> {
+    let mut shipped: Vec<(Vec<u8>, u64)> = Vec::new();
+    let record = {
+        let mut guard = shared.ledger.write().await;
+        service.approve(&mut guard, actor, id, |ledger| {
+            if let Some(bytes) = ledger.last_entry_bytes() {
+                shipped.push((bytes, ledger.active_wal_segment()));
+            }
+        })?
+    };
+    if let Some(ship) = &shared.shipper {
+        for (bytes, segment) in &shipped {
+            if let Err(e) = ship.ship(bytes, *segment).await {
+                warn!(approval = %id, "WAL ship failed — replica may lag: {e}");
+            }
+        }
+    }
+    let message = match record.status {
+        ApprovalStatus::Approved => format!(
+            "Approval request {id} approved; {} entr{} posted",
+            record.posted.len(),
+            if record.posted.len() == 1 { "y" } else { "ies" }
+        ),
+        ApprovalStatus::Pending | ApprovalStatus::Rejected => format!(
+            "Approval recorded for {id}; {} more approver(s) needed",
+            record.approvals_remaining()
+        ),
+    };
+    Ok((message, record_json(&record)))
 }
 
 // ── Row cap helper ────────────────────────────────────────────────────────────

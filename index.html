@@ -263,12 +263,12 @@
             <tr><td class="mono">vledger-crypto</td><td>BLAKE3, AES-256-GCM, Ed25519, Argon2id, Merkle</td></tr>
             <tr><td class="mono">vledger-audit</td><td>WORM log, 14 event types, BLAKE3 chain</td></tr>
             <tr><td class="mono">vledger-compliance</td><td>SOC 2 (8) + PCI-DSS (9) evidence reports</td></tr>
-            <tr><td class="mono">vledger-foureyes</td><td>Four-eyes dual-control approval queue</td></tr>
+            <tr><td class="mono">vledger-foureyes</td><td>Approval queue for agent-prepared and four-eyes entries</td></tr>
             <tr><td class="mono">vledger-ledger</td><td>Core engine, 16 financial invariants</td></tr>
             <tr><td class="mono">vledger-wal</td><td>Write-ahead log, durability, recovery</td></tr>
             <tr><td class="mono">vledger-pages</td><td>Encrypted page store (AES-256-GCM)</td></tr>
             <tr><td class="mono">vledger-hsm</td><td>PyHSM, AWS CloudHSM, Azure HSM</td></tr>
-            <tr><td class="mono">vledger-mcp</td><td>MCP server, 15 tools, port 3000</td></tr>
+            <tr><td class="mono">vledger-mcp</td><td>MCP server, 21 tools, port 3000</td></tr>
           </tbody>
         </table>
       </div>
@@ -698,9 +698,10 @@ impl DbVerifyingKey {
           <tr><td class="mono">key_rotated</td><td>key_id, caller_id</td><td>HSM key rotation completed for one key slot</td></tr>
           <tr><td class="mono">replication_event</td><td>lsn, direction ("shipped"/"received"), peer</td><td>WAL record shipped to or received from replica</td></tr>
           <tr><td class="mono">auth_event</td><td>caller_id, success, peer_addr</td><td>Login attempt (success or failure)</td></tr>
-          <tr><td class="mono">four_eyes_submitted</td><td>approval_id, entry_id, submitter, domain</td><td>Entry submitted for four-eyes approval</td></tr>
-          <tr><td class="mono">four_eyes_approved</td><td>approval_id, approver</td><td>Four-eyes approval granted</td></tr>
-          <tr><td class="mono">four_eyes_rejected</td><td>approval_id, approver, reason</td><td>Four-eyes approval rejected</td></tr>
+          <tr><td class="mono">approval_requested</td><td>approval_id, request_kind, requested_by, agent_session, agent_client, entry_count, amount_sum, currency, domain, required_approvals, risk, idempotency_key</td><td>Entries queued for human approval</td></tr>
+          <tr><td class="mono">approval_granted</td><td>approval_id, approver, approvals, required_approvals</td><td>An approver signed off</td></tr>
+          <tr><td class="mono">approval_rejected</td><td>approval_id, rejected_by, reason</td><td>Request rejected; nothing posted</td></tr>
+          <tr><td class="mono">approved_entry_posted</td><td>approval_id, entry_id, entry_sequence, requested_by, approved_by, agent_session</td><td>Approved entry committed</td></tr>
           <tr><td class="mono">backup_created</td><td>path, size_bytes, caller_id</td><td>Backup snapshot created</td></tr>
           <tr><td class="mono">ledger_exported</td><td>path, entry_count, chain_tip_hex, caller_id</td><td>Ledger exported with <span class="mono">vledger export</span></td></tr>
           <tr><td class="mono">key_rotation_started</td><td>key_ids: Vec&lt;String&gt;, caller_id</td><td>Key rotation process initiated</td></tr>
@@ -717,7 +718,7 @@ impl DbVerifyingKey {
     pub prev_hash: String,     // chain hash of previous event
 }
 // First event: prev_hash = "0000...0000" (64 hex zeros)</pre>
-      <p style="font-size:0.78rem;color:var(--text-muted);">Export formats: JSON (one AuditEvent per line) or CSV (sequence, ts, kind, content_hash prefix, chain_hash prefix, details JSON). License limits: Free=30 days, Starter=90 days, Growth/Enterprise=unlimited.</p>
+      <p style="font-size:0.78rem;color:var(--text-muted);">Export formats: JSON (one AuditEvent per line) or CSV (sequence, ts, kind, content_hash prefix, chain_hash prefix, details JSON). License limits: Free=30 days, Growth/Enterprise/Enterprise Plus=unlimited.</p>
     </div>
 
     <!-- Four-Eyes Tab -->
@@ -737,11 +738,11 @@ impl DbVerifyingKey {
           </table>
           <h3 style="margin-top:16px;margin-bottom:8px;">Key Constraints</h3>
           <ul style="font-size:0.82rem;padding-left:16px;line-height:1.8;">
-            <li><strong>Self-approval prevented:</strong> FourEyesError::SelfApproval if approver_id == submitter_id</li>
+            <li><strong>Self-approval prevented:</strong> ApprovalError::SelfApproval if the approver is the requester; each approver signs once</li>
             <li><strong>Idempotency guard:</strong> approve() checks approved.jsonl first; if found, returns existing record without re-posting (crash-safe)</li>
             <li><strong>Atomic rename:</strong> pending.jsonl.tmp → pending.jsonl (Unix atomic)</li>
             <li><strong>All state changes fsync'd</strong> before returning</li>
-            <li><strong>Audit events</strong> written for all three actions</li>
+            <li><strong>Audit events</strong> written before every state change; a failed write refuses the change</li>
           </ul>
         </div>
         <div>
@@ -871,7 +872,7 @@ fn get(id: Uuid) -&gt; Option&lt;ApprovalRecord&gt;</pre>
         <div class="control-card control-pass">
           <div class="ctrl-id">PCI-7.1</div>
           <div class="ctrl-title">Restrict access — four-eyes enforcement</div>
-          <div class="ctrl-desc">Four-eyes dual-control approval is built into the engine at the type-system level. Checked: catalog/VERSION exists. Confirmed: FourEyesQueue is always available.</div>
+          <div class="ctrl-desc">Four-eyes dual-control approval is built into the engine at the type-system level. Checked: catalog/VERSION exists. Confirmed: the approval queue (vledger approval) is always available.</div>
         </div>
         <div class="control-card control-pass">
           <div class="ctrl-id">PCI-10.2</div>
@@ -933,7 +934,7 @@ fn get(id: Uuid) -&gt; Option&lt;ApprovalRecord&gt;</pre>
           <tr><td>Go</td><td>Connect(), Query(), Execute(), Close()</td></tr>
         </tbody>
       </table>
-      <p style="font-size:0.78rem;color:var(--text-muted);margin-top:8px;">TLS 1.3 mandatory. Loopback connections (127.0.0.1, ::1, localhost) accept self-signed certs with a warning. Non-loopback requires tls_ca_cert. pgwire (port 5432) enables psql, DBeaver, any PostgreSQL driver. MCP server (port 3000) provides 15 tools for local AI models via Ollama (mcp-ollama.py: granite4.2:8b, qwen3.5:9b, gemma4:e4b, gpt-oss:20b).</p>
+      <p style="font-size:0.78rem;color:var(--text-muted);margin-top:8px;">TLS 1.3 mandatory. Loopback connections (127.0.0.1, ::1, localhost) accept self-signed certs with a warning. Non-loopback requires tls_ca_cert. pgwire (port 5432) enables psql, DBeaver, any PostgreSQL driver. MCP server (port 3000) provides 21 tools for local AI models via Ollama (mcp-ollama.py: granite4.2:8b, qwen3.5:9b, gemma4:e4b, gpt-oss:20b).</p>
     </div>
   </div>
 </div>
@@ -1456,9 +1457,9 @@ function runInvestigation() {
       <strong style="margin-left:8px;">Four-Eyes Approval Required — VectorLedger Invariant #10</strong>
       <table style="margin-top:10px;font-size:0.8rem;">
         <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Ledger evidence</td><td>${ledgerMode ? 'Accounts requiring approval: ' + esc(accounts) + ' · status ' + esc(status) + (approvedBy ? ' · approved_by ' + esc(approvedBy) : ' · no approved_by recorded') : 'Offline scenario; no ledger state'}</td></tr>
-        <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Rule</td><td>Second sign-off is required before this entry can be treated as approved. Self-approval is prevented by FourEyesError::SelfApproval when approver_id == submitter_id.</td></tr>
-        <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Queue</td><td><span class="mono">vledger-data/foureyes/pending.jsonl</span> — the gateway is read-only; use the ledger's four-eyes workflow to approve or reject. This page does not write to the queue.</td></tr>
-        <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Audit</td><td>FourEyesSubmitted → FourEyesApproved/Rejected events are written to the WORM log by the four-eyes queue.</td></tr>
+        <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Rule</td><td>Second sign-off is required before this entry can be treated as approved. Self-approval is prevented by ApprovalError::SelfApproval when the approver is the requester.</td></tr>
+        <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Queue</td><td><span class="mono">vledger-data/foureyes/pending.jsonl</span> — the gateway is read-only; approve or reject with <span class="mono">vledger approval approve|reject &lt;id&gt;</span>. This page does not write to the queue.</td></tr>
+        <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Audit</td><td>approval_requested → approval_granted / approval_rejected → approved_entry_posted events are written to the WORM log by the approval queue.</td></tr>
       </table>
       ${ledgerMode ? '' : `<div class="btn-row" style="margin-top:8px;">
         <button class="btn btn-primary" onclick="this.textContent='Approved (offline demo only)';this.disabled=true;">Approve (offline demo)</button>

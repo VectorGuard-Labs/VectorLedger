@@ -12,12 +12,21 @@
 //! | Tool name            | Description |
 //! |----------------------|-------------|
 //! | `query_ledger`       | Run any read-only SELECT against the ledger |
-//! | `post_entry`         | Record a new double-entry journal entry |
+//! | `prepare_entry`      | Validate an entry and queue it for human approval |
+//! | `request_correction` | Queue a reversal + corrected entry for approval |
+//! | `get_approval_status`| Report where an approval request stands |
 //! | `get_balance`        | Return current balance for an account |
 //! | `list_accounts`      | List all accounts (optional domain/currency filter) |
 //! | `query_ledger_lines` | Query individual debit/credit lines |
 //! | `verify_chain`       | Verify cryptographic chain integrity |
 //! | `merkle_root`        | Compute Merkle root over a sequence range |
+//!
+//! ## Authorization model
+//! Each `initialize` logs in a VectorLedger user (`Authorization: Basic`);
+//! every tool runs with that user's role and tenant scope. Agents never post
+//! entries: `prepare_entry` and `request_correction` validate and queue them,
+//! and an operator or admin who is not the requester approves them outside
+//! MCP with `vledger approval approve <id>`. All SQL from MCP is read-only.
 //!
 //! ## Usage
 //! ```no_run
@@ -32,7 +41,12 @@ pub mod counter;
 mod entry_tools;
 mod evidence_tools;
 pub mod network;
+mod requests;
+pub mod session;
 pub mod tools;
+
+#[cfg(test)]
+mod http_tests;
 
 use std::sync::{Arc, RwLock};
 
@@ -48,10 +62,18 @@ use tokio::sync::{broadcast, Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
+use vledger_foureyes::AgentContext;
 use vledger_ledger::LedgerStore;
+use vledger_server::approvals::{Actor, ApprovalService};
 use vledger_server::auth::{Session, UserStore};
 
-pub use counter::{AgentQueryCounter, RunCounter, LIMIT_GROWTH, LIMIT_STARTER, LIMIT_UNLIMITED};
+pub use counter::{
+    monthly_limit_for_tier, prepare_for_install, AgentQueryCounter, InstallOutcome,
+    QueryLimitError, LIMIT_GROWTH, LIMIT_UNLIMITED,
+};
+pub use session::{
+    LoginError, SessionError, SessionStore, AUTH_ERROR_CODE, SESSION_ERROR_CODE, SESSION_HEADER,
+};
 
 // ── Public configuration ──────────────────────────────────────────────────────
 
@@ -60,37 +82,23 @@ pub use counter::{AgentQueryCounter, RunCounter, LIMIT_GROWTH, LIMIT_STARTER, LI
 pub struct McpConfig {
     /// Address to bind, e.g. `"127.0.0.1:3000"`.
     pub bind: String,
-    /// Username the MCP server authenticates with against the UserStore.
-    pub username: String,
-    /// Password for the above user.
-    pub password: String,
-    /// Monthly Agent Query limit. 0 = unlimited (Enterprise).
-    /// Starter = 10, Growth = 100.
-    pub monthly_limit: u64,
+    /// Active license. Sets the monthly Agent Query limit and the key that
+    /// signs the query counter.
+    pub license: vledger_license::LicenseStore,
     /// Data directory used to persist the query counter.
     pub data_dir: std::path::PathBuf,
-    /// Session idle timeout in seconds. A new `initialize` after this many
-    /// seconds of inactivity since the last `initialize` counts as a new
-    /// Agent Query. Default: 1800 (30 minutes).
-    ///
-    /// This prevents a user leaving their client open all week from consuming
-    /// only 1 Agent Query across 5 days of use. After 30 minutes of inactivity
-    /// the session expires and the next question starts a new Agent Query.
+    /// Session idle timeout in seconds: a session with no request for this
+    /// long expires, and the client's next `initialize` is a new Agent Query.
     pub session_timeout_secs: u64,
+    /// Maximum session length in seconds, however active the session is.
+    pub session_max_age_secs: u64,
 }
 
-impl Default for McpConfig {
-    fn default() -> Self {
-        Self {
-            bind: "127.0.0.1:3000".to_string(),
-            username: "admin".to_string(),
-            password: String::new(),
-            monthly_limit: LIMIT_UNLIMITED,
-            data_dir: std::path::PathBuf::from("./vledger-data"),
-            session_timeout_secs: 30 * 60, // 30 minutes
-        }
-    }
-}
+/// Default session idle timeout: 30 minutes.
+pub const SESSION_IDLE_TIMEOUT_SECS: u64 = 30 * 60;
+
+/// Default maximum session length: 2 hours.
+pub const SESSION_MAX_AGE_SECS: u64 = 2 * 60 * 60;
 
 // ── JSON-RPC 2.0 wire types ───────────────────────────────────────────────────
 
@@ -145,28 +153,41 @@ impl JsonRpcResponse {
 
 // ── Shared server state ───────────────────────────────────────────────────────
 
-/// Shared server state — holds either direct ledger access OR a network
-/// connection to a running `vledger start` instance (never both).
+/// Where tools read the ledger and send entry requests.
+pub(crate) enum Backend {
+    /// This process opened the data directory.
+    Direct {
+        ledger: Arc<RwLock<LedgerStore>>,
+        user_store: Arc<UserStore>,
+        approvals: Arc<ApprovalService>,
+    },
+    /// Requests go to a running `vledger start` server.
+    Network(network::NetworkTarget),
+}
+
+/// The person logged in to one MCP session. Every tool runs as them.
+#[derive(Clone)]
+pub(crate) enum Identity {
+    Direct {
+        session: Arc<Session>,
+        actor: Actor,
+    },
+    /// A server connection authenticated as the person, flagged as an agent.
+    Network(Arc<network::NetworkConnection>),
+}
+
+/// Shared server state.
 #[derive(Clone)]
 pub(crate) struct AppState {
-    /// Direct mode: shared ledger store (None in network mode).
-    pub ledger: Option<Arc<RwLock<LedgerStore>>>,
-    /// Direct mode: authenticated session (None in network mode).
-    pub session: Option<Arc<Session>>,
-    /// Network mode: proxy connection to a running vledger server (None in direct mode).
-    pub network: Option<Arc<network::NetworkConnection>>,
+    pub backend: Arc<Backend>,
     /// Broadcast channel used to push SSE events to connected clients.
     pub sse_tx: broadcast::Sender<String>,
     /// Bind address used to construct the absolute message URL for SSE clients.
     pub bind_addr: String,
-    /// Monthly Agent Run counter (shared across all SSE connections).
-    pub run_counter: Arc<Mutex<RunCounter>>,
-    /// Timestamp of the last `initialize` request.
-    /// Used to detect session expiry — if more than `session_timeout_secs`
-    /// have elapsed, the next initialize counts as a new Agent Query.
-    pub last_initialize: Arc<Mutex<Option<std::time::Instant>>>,
-    /// Session idle timeout in seconds.
-    pub session_timeout_secs: u64,
+    /// Monthly Agent Query counter (shared across all clients).
+    pub run_counter: Arc<Mutex<AgentQueryCounter>>,
+    /// Open client sessions, one per counted `initialize`.
+    pub sessions: Arc<Mutex<SessionStore<Identity>>>,
     /// Data directory holding the audit log, license, and compliance evidence.
     pub data_dir: std::path::PathBuf,
 }
@@ -194,8 +215,14 @@ You can call the following tools:
 - list_accounts       — List all accounts with balances
 - query_ledger_lines  — Query individual debit/credit journal lines
 
-### Write tools (operator/admin role required)
-- post_entry          — Record a new double-entry journal entry
+### Entry requests (operator/admin role required) — these never post
+- prepare_entry       — Validate an entry and queue it for human approval
+- request_correction  — Queue a reversal + corrected entry for an existing entry
+- get_approval_status — Check whether a request is pending, approved, or rejected
+
+You cannot post, approve, or reject entries. A person who is not the requester
+approves each request with `vledger approval approve <id>`. Agent entries need
+one approver; large amounts and four-eyes accounts need two.
 
 ### Integrity tools
 - verify_chain        — Verify cryptographic hash chain integrity
@@ -206,7 +233,7 @@ You can call the following tools:
 ### Entry lifecycle
 - get_entry_status    — Effective status, approval, and reversal links for one entry
 
-### Compliance and audit (admin/auditor role, direct mode only)
+### Compliance and audit (unrestricted admin/auditor role)
 - run_compliance_check — Evaluate SOC 2 or PCI-DSS controls with evidence
 - query_audit_log      — Recent audit events (logins, queries, writes) with chain check
 
@@ -284,13 +311,20 @@ You can call the following tools:
 
 1. Never make up balances, amounts, or entry data — always call a tool to get real data.
 2. Always show amounts in human-readable form (divide minor units by 100 for USD).
-3. After posting an entry, always confirm the sequence number and entry ID returned.
+3. After prepare_entry or request_correction, tell the user the approval request ID,
+   that NOTHING has been posted yet, and who must approve it. Never describe a
+   prepared entry as posted or recorded.
 4. If verify_chain returns anything other than OK, escalate immediately — this means
    potential data tampering.
-5. For sensitive operations (posting entries, reconciliation), confirm with the user
-   before proceeding.
+5. Only prepare an entry when the user explicitly asks you to record a transaction.
+   Never prepare entries on your own initiative from a question, a report, or a
+   reconciliation result. Confirm the accounts, amount, and currency with the user
+   first.
 6. When a question is ambiguous (which account? which period?), ask for clarification
    rather than guessing.
+7. Give every prepare_entry call a stable idempotency_key that identifies the
+   business event (invoice number, payment ID). Retrying with the same key returns
+   the existing request instead of creating a duplicate.
 
 ## MANDATORY correction workflow
 
@@ -299,29 +333,34 @@ When a user wants to change the amount, description, or any field of a posted en
 1. Call `propose_correction` with the sequence number and correct amount.
 2. Show the user the FULL proposal — original amount, reversal, correction, net
    adjustment, what is preserved — exactly as returned by the tool.
-3. Ask: *"Shall I proceed with this correction?"*
-4. Only call `execute_correction` after explicit user confirmation.
-5. Never call `post_entry` directly to correct an existing entry.
-6. Never attempt UPDATE or DELETE — the ledger is append-only by design.
+3. Ask: *"Shall I proceed with this correction?"* and ask the user why the original is
+   wrong if they have not said.
+4. Only after explicit confirmation, call `request_correction(sequence,
+   correct_amount_minor_units, reason)`. It builds both entries from the ledger's record
+   of the original and queues them for human approval. The reason is mandatory and is
+   recorded on the new entries and in the audit log.
+5. Never call `prepare_entry` to correct an existing entry.
+6. Never attempt UPDATE or DELETE — the ledger is append-only by design and no tool can
+   rewrite or remove an entry. After approval the original stays, marked Reversed.
 
 The correct accounting workflow for corrections is:
   Original → Reversal (-original amount) → Correction (+correct amount)
 
 This preserves the historical record while updating the ledger's economic state.
 
-Before calling `post_entry` for any transaction involving named individuals or entities:
+Before calling `prepare_entry` for any transaction involving named individuals or entities:
 
 1. Call `resolve_account` for EVERY named party (debit side AND credit side).
-2. If resolve_account returns NOT_FOUND or MULTIPLE_FOUND — STOP. Do not post.
+2. If resolve_account returns NOT_FOUND or MULTIPLE_FOUND — STOP. Do not prepare.
    Ask the user to provide the correct account code or UUID.
 3. If resolve_account returns a single confirmed match — show the user the
-   account details and ask them to confirm before posting.
-4. Only call `post_entry` after explicit user confirmation of the resolved accounts.
+   account details and ask them to confirm before preparing the entry.
+4. Only call `prepare_entry` after explicit user confirmation of the resolved accounts.
 
 This is the identity → authorization → accounting chain:
 - Identity:      Who is this person? (resolve_account)
-- Authorization: Is this the right account? (user confirms)
-- Accounting:    Record the double-entry (post_entry)
+- Authorization: Is this the right account? (user confirms; an approver signs off)
+- Accounting:    Request the double-entry (prepare_entry), posted after approval
 
 NEVER skip steps 1–3. NEVER assign a random or unverified account to a named
 individual. Cryptographic integrity proves the recorded transaction wasn't altered —
@@ -353,26 +392,43 @@ pub fn tool_list() -> Value {
                 }
             },
             {
-                "name": "post_entry",
-                "description": "Record a new double-entry journal entry. Both debit and credit sides \
-                                are written atomically and hash-chained. amount MUST be in minor units \
-                                (e.g. $100.00 USD = 10000). The ledger is append-only — corrections \
-                                require a separate reversal entry. \
-                                WARNING: Do NOT call this to correct an existing entry amount. \
-                                Use propose_correction instead.",
+                "name": "prepare_entry",
+                "description": "Validate a new double-entry journal entry and queue it for human \
+                                approval. NOTHING IS POSTED: an operator or admin who is not the \
+                                requester must approve it with `vledger approval approve <id>`. \
+                                Validation checks accounts, currency, balances, limits, and tenant \
+                                scope now; the ledger re-checks when the entry is approved. \
+                                amount MUST be in minor units (e.g. $100.00 USD = 10000). \
+                                Only call this when the user explicitly asks to record a \
+                                transaction and has confirmed the accounts and amount. \
+                                Do NOT use it to correct an existing entry — use \
+                                propose_correction and request_correction.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "description":    { "type": "string",  "description": "Human-readable transaction description." },
-                        "debit_account":  { "type": "string",  "description": "Account code (e.g. 'CASH') or UUID to debit." },
-                        "credit_account": { "type": "string",  "description": "Account code or UUID to credit." },
-                        "amount":         { "type": "integer", "description": "Amount in minor units (cents). Must be positive. $100.00 = 10000." },
-                        "currency":       { "type": "string",  "description": "ISO 4217 currency code, e.g. 'USD'." },
-                        "domain":         { "type": "string",  "description": "Ledger domain (default: 'main')." },
-                        "external_ref":   { "type": "string",  "description": "External system reference ID (optional)." },
-                        "metadata":       { "type": "string",  "description": "JSON metadata string (optional)." }
+                        "description":     { "type": "string",  "description": "Human-readable transaction description." },
+                        "debit_account":   { "type": "string",  "description": "Account code (e.g. 'CASH') or UUID to debit." },
+                        "credit_account":  { "type": "string",  "description": "Account code or UUID to credit." },
+                        "amount":          { "type": "integer", "description": "Amount in minor units (cents). Must be positive. $100.00 = 10000." },
+                        "currency":        { "type": "string",  "description": "ISO 4217 currency code, e.g. 'USD'." },
+                        "idempotency_key": { "type": "string",  "description": "Stable ID for this business event (invoice or payment number). Reusing it returns the existing request." },
+                        "domain":          { "type": "string",  "description": "Ledger domain (default: 'main')." },
+                        "external_ref":    { "type": "string",  "description": "External system reference ID (optional)." }
                     },
-                    "required": ["description", "debit_account", "credit_account", "amount", "currency"]
+                    "required": ["description", "debit_account", "credit_account", "amount", "currency", "idempotency_key"]
+                }
+            },
+            {
+                "name": "get_approval_status",
+                "description": "Show an approval request: pending, approved (with posted sequence \
+                                numbers), or rejected (with the reason), plus its entries and who \
+                                has approved so far.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "Approval request UUID from prepare_entry or request_correction." }
+                    },
+                    "required": ["id"]
                 }
             },
             {
@@ -475,8 +531,7 @@ pub fn tool_list() -> Value {
                 "name": "get_inclusion_proof",
                 "description": "Return a Merkle inclusion proof that an entry belongs to a sequence \
                                 range. The proof resolves to the root merkle_root returns for the same \
-                                range, so an auditor holding that root can verify it offline. Direct \
-                                mode only.",
+                                range, so an auditor holding that root can verify it offline.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -492,7 +547,7 @@ pub fn tool_list() -> Value {
                 "description": "Evaluate SOC 2 or PCI-DSS controls against this installation and \
                                 return PASS/FAIL/WARN evidence per control. Requires the admin or \
                                 auditor role, an unrestricted session, and the compliance_report \
-                                license feature. Direct mode only.",
+                                license feature.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -508,8 +563,7 @@ pub fn tool_list() -> Value {
                 "description": "Return the most recent audit log events (logins, queries, posted \
                                 entries, key rotations, backups) and verify the audit log's own hash \
                                 chain. Requires the admin or auditor role and an unrestricted \
-                                session. The license tier limits how far back it reads. Direct \
-                                mode only.",
+                                session. The license tier limits how far back it reads.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -643,9 +697,9 @@ pub fn tool_list() -> Value {
                                 a structured proposal showing exactly what will happen — the reversal and \
                                 correction entries — before anything is written. \
                                 The agent MUST show this proposal to the user and receive explicit \
-                                confirmation before calling execute_correction. \
-                                NEVER call post_entry directly to correct an existing entry. \
-                                NEVER skip this step and go directly to execute_correction.",
+                                confirmation before calling request_correction. \
+                                NEVER call prepare_entry to correct an existing entry. \
+                                NEVER skip this step and go directly to request_correction.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -662,28 +716,22 @@ pub fn tool_list() -> Value {
                 }
             },
             {
-                "name": "execute_correction",
-                "description": "Step 2 of the correction workflow. Execute the reversal and correction \
-                                entries ONLY after propose_correction has been shown to the user and they \
-                                have explicitly confirmed they want to proceed. Posts the reversal entry \
-                                (flipped debit/credit at original amount) and the correction entry \
-                                (correct amount), then verifies chain integrity and returns a full \
-                                confirmation summary.",
+                "name": "request_correction",
+                "description": "Step 2 of the correction workflow. Call ONLY after propose_correction \
+                                was shown to the user and they explicitly confirmed. Queues a reversal \
+                                of the original amount and a corrected entry for human approval; both \
+                                are built from the ledger's own record of entry `sequence`. NOTHING IS \
+                                POSTED until an approver who is not the requester runs \
+                                `vledger approval approve <id>`. Asking twice for the same correction \
+                                returns the same request.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "sequence":                    { "type": "integer", "description": "Original entry sequence number." },
-                        "correct_amount_minor_units":  { "type": "integer", "description": "Correct amount in minor units." },
-                        "original_amount_minor_units": { "type": "integer", "description": "Original amount in minor units (from propose_correction)." },
-                        "debit_account_id":            { "type": "string",  "description": "UUID of the original debit account." },
-                        "credit_account_id":           { "type": "string",  "description": "UUID of the original credit account." },
-                        "original_description":        { "type": "string",  "description": "Description of the original entry." },
-                        "original_entry_id":           { "type": "string",  "description": "UUID of the original entry." },
-                        "currency":                    { "type": "string",  "description": "Currency code (default: USD)." },
-                        "domain":                      { "type": "string",  "description": "Domain (default: main)." }
+                        "sequence":                   { "type": "integer", "description": "Sequence number of the entry to correct." },
+                        "correct_amount_minor_units": { "type": "integer", "description": "The correct amount in minor units." },
+                        "reason":                     { "type": "string",  "description": "Why the original entry is wrong, from the user (at least 10 characters). Recorded on both new entries and in the audit log." }
                     },
-                    "required": ["sequence", "correct_amount_minor_units", "original_amount_minor_units",
-                                 "debit_account_id", "credit_account_id", "original_description", "original_entry_id"]
+                    "required": ["sequence", "correct_amount_minor_units", "reason"]
                 }
             }
         ]
@@ -724,10 +772,24 @@ async fn handle_sse(State(state): State<AppState>) -> impl IntoResponse {
 /// JSON-RPC spec. We return HTTP 204 No Content for those.
 async fn handle_message(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<JsonRpcRequest>,
 ) -> axum::response::Response {
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
+
+    let session_id = headers
+        .get(SESSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let credentials = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(session::parse_basic_auth);
+    let request = Incoming {
+        session_id: session_id.as_deref(),
+        credentials: credentials.as_ref(),
+    };
 
     // Log every incoming request so we can debug client handshakes.
     tracing::debug!(
@@ -745,29 +807,43 @@ async fn handle_message(
     let is_notification = req.id.is_none();
 
     if is_notification {
-        let _ = dispatch(state, req).await;
+        let _ = dispatch(state, req, &request).await;
         return StatusCode::NO_CONTENT.into_response();
     }
 
     let id = req.id.clone();
-    let resp = dispatch(state, req).await;
-    Json(match resp {
-        Ok(result) => JsonRpcResponse::ok(id, result),
-        Err(e) => JsonRpcResponse::err(id, -32000, e.to_string()),
-    })
-    .into_response()
+    match dispatch(state, req, &request).await {
+        Ok(reply) => {
+            let mut response = Json(JsonRpcResponse::ok(id, reply.result)).into_response();
+            if let Some(new_session) = reply.new_session {
+                if let Ok(value) = axum::http::HeaderValue::from_str(&new_session) {
+                    response.headers_mut().insert(SESSION_HEADER, value);
+                }
+            }
+            response
+        }
+        Err(e) => {
+            let code = if e.downcast_ref::<SessionError>().is_some() {
+                SESSION_ERROR_CODE
+            } else if e.downcast_ref::<LoginError>().is_some() {
+                AUTH_ERROR_CODE
+            } else {
+                -32000
+            };
+            Json(JsonRpcResponse::err(id, code, e.to_string())).into_response()
+        }
+    }
 }
 
 /// `GET /health` — simple liveness check.
 async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
     let counter = state.run_counter.lock().await;
     let remaining = counter.remaining();
-    let last_init = state.last_initialize.lock().await;
-    let session_active = last_init
-        .map(|t| t.elapsed().as_secs() < state.session_timeout_secs)
-        .unwrap_or(false);
-    let session_age_secs = last_init.map(|t| t.elapsed().as_secs());
-    drop(last_init);
+    let sessions = state.sessions.lock().await;
+    let active_sessions = sessions.active(std::time::Instant::now());
+    let session_timeout_secs = sessions.idle_timeout_secs();
+    let session_max_age_secs = sessions.max_age_secs();
+    drop(sessions);
 
     let mut resp = serde_json::json!({
         "ok": true,
@@ -775,108 +851,188 @@ async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
         "version": env!("CARGO_PKG_VERSION"),
         "tools": tool_list()["tools"].as_array().map_or(0, Vec::len),
         "agent_queries_used": counter.count(),
+        "agent_query_counter_verified": counter.count().is_some(),
         "agent_queries_limit": if counter.limit() == 0 {
             serde_json::Value::String("unlimited".into())
         } else {
             serde_json::Value::Number(counter.limit().into())
         },
-        "session_active": session_active,
-        "session_timeout_secs": state.session_timeout_secs,
+        "active_sessions": active_sessions,
+        "session_timeout_secs": session_timeout_secs,
+        "session_max_age_secs": session_max_age_secs,
     });
     if let Some(r) = remaining {
         resp["agent_queries_remaining"] = serde_json::Value::Number(r.into());
     } else {
         resp["agent_queries_remaining"] = serde_json::Value::String("unlimited".into());
     }
-    if let Some(age) = session_age_secs {
-        resp["session_idle_secs"] = serde_json::Value::Number(age.into());
-    }
     Json(resp)
 }
 
 // ── JSON-RPC dispatcher ───────────────────────────────────────────────────────
 
-async fn dispatch(state: AppState, req: JsonRpcRequest) -> Result<Value> {
+/// A successful dispatch: the JSON-RPC result plus, for `initialize`, the
+/// ID of the session it opened.
+struct Reply {
+    result: Value,
+    new_session: Option<String>,
+}
+
+impl From<Value> for Reply {
+    fn from(result: Value) -> Self {
+        Self {
+            result,
+            new_session: None,
+        }
+    }
+}
+
+/// Session ID and credentials from one HTTP request.
+struct Incoming<'a> {
+    session_id: Option<&'a str>,
+    credentials: Option<&'a (String, String)>,
+}
+
+/// `initialize`: log the person in, consume one Agent Query, and open a
+/// session that carries their identity.
+///
+/// Credentials come from an `Authorization: Basic` header and are checked
+/// before the query is counted, so a failed login is free. Every
+/// `initialize` is a new session; `tools/call` within it is free until the
+/// idle timeout or maximum age ends it.
+async fn initialize(state: &AppState, params: &Value, request: &Incoming<'_>) -> Result<Reply> {
+    let (username, password) = request.credentials.ok_or(LoginError::Missing)?;
+    let session_id = session::new_session_id();
+    let agent = AgentContext {
+        session_id: session_id.clone(),
+        client_name: params["clientInfo"]["name"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_string(),
+    };
+    let identity = login(&state.backend, username, password, agent).await?;
+    {
+        let mut counter = state.run_counter.lock().await;
+        counter.consume().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Some(remaining) = counter.remaining() {
+            info!(remaining, user = %username, "Agent Query started (new session)");
+        }
+    }
+    state
+        .sessions
+        .lock()
+        .await
+        .open(session_id.clone(), std::time::Instant::now(), identity);
+
+    Ok(Reply {
+        result: json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {
+                "tools": {}
+            },
+            "serverInfo": {
+                "name": "vledger-mcp",
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "instructions": AGENT_SYSTEM_PROMPT
+        }),
+        new_session: Some(session_id),
+    })
+}
+
+/// Authenticate `username` for an agent session.
+async fn login(
+    backend: &Backend,
+    username: &str,
+    password: &str,
+    agent: AgentContext,
+) -> Result<Identity> {
+    match backend {
+        Backend::Direct { user_store, .. } => {
+            let session = user_store
+                .authenticate(username, password)
+                .map_err(|e| LoginError::Failed(e.to_string()))?;
+            let actor = Actor::from_session(&session).via_agent(agent);
+            Ok(Identity::Direct {
+                session: Arc::new(session),
+                actor,
+            })
+        }
+        Backend::Network(target) => {
+            let conn = network::NetworkConnection::connect(target, username, password, Some(agent))
+                .await
+                .map_err(|e| LoginError::Failed(format!("{e:#}")))?;
+            Ok(Identity::Network(Arc::new(conn)))
+        }
+    }
+}
+
+async fn dispatch(state: AppState, req: JsonRpcRequest, request: &Incoming<'_>) -> Result<Reply> {
     match req.method.as_str() {
         // ── MCP lifecycle ─────────────────────────────────────────────────
-        "initialize" => {
-            // ── Agent Query billing boundary with session expiry ──────────
-            // Count a new Agent Query when:
-            //   (a) This is the first initialize since the server started, OR
-            //   (b) More than session_timeout_secs have elapsed since the
-            //       last initialize (session expired).
-            //
-            // This means:
-            //   - Ask 10 questions in 20 minutes = 1 Agent Query (one session)
-            //   - Leave the agent open overnight, ask again = 2 Agent Queries
-            //   - Leave it open all week = one query per 30-minute active period
-            let should_count = {
-                let last = state.last_initialize.lock().await;
-                match *last {
-                    None => true, // first initialize ever
-                    Some(t) => t.elapsed().as_secs() >= state.session_timeout_secs,
-                }
-            };
-
-            if should_count {
-                let mut counter = state.run_counter.lock().await;
-                if let Err(e) = counter.consume() {
-                    return Err(anyhow::anyhow!("Agent Query limit reached: {}", e));
-                }
-                if let Some(remaining) = counter.remaining() {
-                    info!(remaining, "Agent Query started (new session)");
-                }
-            } else {
-                info!("Agent Query continued (session still active — within 30 min window)");
-            }
-
-            // Update last_initialize timestamp.
-            {
-                let mut last = state.last_initialize.lock().await;
-                *last = Some(std::time::Instant::now());
-            }
-
-            Ok(json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {
-                    "tools": {}
-                },
-                "serverInfo": {
-                    "name": "vledger-mcp",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "instructions": AGENT_SYSTEM_PROMPT
-            }))
-        }
+        "initialize" => initialize(&state, &req.params, request).await,
 
         "notifications/initialized" => {
             // Client acknowledgement — nothing to return.
-            Ok(json!(null))
+            Ok(json!(null).into())
         }
 
         // ── Tool discovery ────────────────────────────────────────────────
-        "tools/list" => Ok(tool_list()),
+        "tools/list" => Ok(tool_list().into()),
 
         // ── Tool invocation ───────────────────────────────────────────────
         "tools/call" => {
+            let identity = state
+                .sessions
+                .lock()
+                .await
+                .touch(request.session_id, std::time::Instant::now())?;
             let tool_name = req.params["name"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("Missing 'name' in tools/call params"))?;
             let args = &req.params["arguments"];
-
-            if let Some(ref net) = state.network {
-                // Network mode: proxy through running vledger server
-                network::dispatch_tool_network(tool_name, args, net).await
-            } else if let (Some(ref ledger), Some(ref session)) = (&state.ledger, &state.session) {
-                // Direct mode: access data directory
-                tools::dispatch_tool(tool_name, args, ledger, session, &state.data_dir)
-            } else {
-                anyhow::bail!("MCP server has no ledger connection")
-            }
+            call_tool(&state, &identity, tool_name, args)
+                .await
+                .map(Reply::from)
         }
 
         // ── Unknown method ────────────────────────────────────────────────
         other => anyhow::bail!("Unknown method: {other}"),
+    }
+}
+
+/// Run `tool` as the session's person.
+async fn call_tool(
+    state: &AppState,
+    identity: &Identity,
+    tool: &str,
+    args: &Value,
+) -> Result<Value> {
+    let is_request = requests::REQUEST_TOOLS.contains(&tool);
+    match (&*state.backend, identity) {
+        (
+            Backend::Direct {
+                ledger, approvals, ..
+            },
+            Identity::Direct { session, actor },
+        ) => {
+            if is_request {
+                requests::direct(tool, args, ledger, approvals, actor)
+            } else {
+                tools::dispatch_tool(tool, args, ledger, session, &state.data_dir)
+            }
+        }
+        (Backend::Network(_), Identity::Network(conn)) => {
+            if is_request {
+                requests::network(tool, args, conn).await
+            } else {
+                network::dispatch_tool_network(tool, args, conn).await
+            }
+        }
+        (Backend::Direct { .. }, Identity::Network(_))
+        | (Backend::Network(_), Identity::Direct { .. }) => {
+            anyhow::bail!("MCP session does not match the server mode; send initialize again")
+        }
     }
 }
 
@@ -894,6 +1050,28 @@ async fn handle_fallback(req: axum::extract::Request) -> impl IntoResponse {
     StatusCode::NOT_FOUND
 }
 
+/// Build the HTTP routes for `state`.
+fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/sse", get(handle_sse))
+        .route("/message", post(handle_message))
+        .route("/health", get(handle_health))
+        .fallback(handle_fallback)
+        .with_state(state)
+        .layer(
+            tower_http::cors::CorsLayer::new()
+                .allow_origin(tower_http::cors::Any)
+                .allow_methods([
+                    axum::http::Method::GET,
+                    axum::http::Method::POST,
+                    axum::http::Method::OPTIONS,
+                ])
+                .allow_headers(tower_http::cors::Any)
+                .expose_headers([axum::http::HeaderName::from_static(SESSION_HEADER)]),
+        )
+        .layer(tower_http::trace::TraceLayer::new_for_http())
+}
+
 /// The MCP HTTP server.
 ///
 /// Supports two modes:
@@ -904,9 +1082,15 @@ async fn handle_fallback(req: axum::extract::Request) -> impl IntoResponse {
 ///   `vledger start` is already running and holds the data directory lock.
 pub struct McpServer {
     config: McpConfig,
-    ledger: Option<Arc<RwLock<LedgerStore>>>,
-    user_store: Option<Arc<UserStore>>,
-    network: Option<Arc<network::NetworkConnection>>,
+    mode: Mode,
+}
+
+enum Mode {
+    Direct {
+        ledger: Arc<RwLock<LedgerStore>>,
+        user_store: Arc<UserStore>,
+    },
+    Network(network::NetworkTarget),
 }
 
 impl McpServer {
@@ -921,22 +1105,18 @@ impl McpServer {
     ) -> Self {
         Self {
             config,
-            ledger: Some(ledger),
-            user_store: Some(user_store),
-            network: None,
+            mode: Mode::Direct { ledger, user_store },
         }
     }
 
     /// Create a new MCP server in **network mode**.
     ///
-    /// All tool calls are proxied to the running `vledger start` server.
-    /// The data directory is never opened — no lock conflict.
-    pub fn new_network(config: McpConfig, network: Arc<network::NetworkConnection>) -> Self {
+    /// Each MCP session logs in to the running `vledger start` server at
+    /// `target` as its own user. The data directory is never opened.
+    pub fn new_network(config: McpConfig, target: network::NetworkTarget) -> Self {
         Self {
             config,
-            ledger: None,
-            user_store: None,
-            network: Some(network),
+            mode: Mode::Network(target),
         }
     }
 
@@ -944,76 +1124,43 @@ impl McpServer {
     pub async fn run(self, shutdown: CancellationToken) -> Result<()> {
         let (sse_tx, _) = broadcast::channel::<String>(64);
 
-        // Open the monthly Agent Query counter.
-        let run_counter = Arc::new(Mutex::new(
-            counter::AgentQueryCounter::open(&self.config.data_dir, self.config.monthly_limit)
-                .map_err(|e| anyhow::anyhow!("Failed to open Agent Query counter: {e}"))?,
-        ));
+        let license = &self.config.license;
+        let run_counter = Arc::new(Mutex::new(AgentQueryCounter::open(
+            &self.config.data_dir,
+            license,
+            monthly_limit_for_tier(&license.tier),
+        )));
+        let sessions = Arc::new(Mutex::new(SessionStore::new(
+            std::time::Duration::from_secs(self.config.session_timeout_secs),
+            std::time::Duration::from_secs(self.config.session_max_age_secs),
+        )));
 
-        {
-            let c = run_counter.lock().await;
-            let limit_str = if c.limit() == 0 {
-                "unlimited".to_string()
-            } else {
-                c.limit().to_string()
-            };
-            info!(
-                used = c.count(),
-                limit = %limit_str,
-                "Agent Run counter loaded"
-            );
-        }
-
-        let state = if let Some(net) = self.network {
-            AppState {
-                ledger: None,
-                session: None,
-                network: Some(net),
-                sse_tx,
-                bind_addr: self.config.bind.clone(),
-                run_counter,
-                last_initialize: Arc::new(Mutex::new(None)),
-                session_timeout_secs: self.config.session_timeout_secs,
-                data_dir: self.config.data_dir.clone(),
+        let backend = match self.mode {
+            Mode::Direct { ledger, user_store } => {
+                let audit_path = self.config.data_dir.join("audit").join("audit.log");
+                let audit_log =
+                    Arc::new(vledger_audit::AuditLog::open(&audit_path).map_err(|e| {
+                        anyhow::anyhow!("Cannot open audit log at {}: {e}", audit_path.display())
+                    })?);
+                let approvals = Arc::new(ApprovalService::open(&self.config.data_dir, audit_log)?);
+                Backend::Direct {
+                    ledger,
+                    user_store,
+                    approvals,
+                }
             }
-        } else {
-            let session = Arc::new(
-                self.user_store
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("No user store configured"))?
-                    .authenticate(&self.config.username, &self.config.password)
-                    .map_err(|e| anyhow::anyhow!("MCP server auth failed: {e}"))?,
-            );
-            AppState {
-                ledger: self.ledger,
-                session: Some(session),
-                network: None,
-                sse_tx,
-                bind_addr: self.config.bind.clone(),
-                run_counter,
-                last_initialize: Arc::new(Mutex::new(None)),
-                session_timeout_secs: self.config.session_timeout_secs,
-                data_dir: self.config.data_dir.clone(),
-            }
+            Mode::Network(target) => Backend::Network(target),
+        };
+        let state = AppState {
+            backend: Arc::new(backend),
+            sse_tx,
+            bind_addr: self.config.bind.clone(),
+            run_counter,
+            sessions,
+            data_dir: self.config.data_dir.clone(),
         };
 
-        let app = Router::new()
-            .route("/sse", get(handle_sse))
-            .route("/message", post(handle_message))
-            .route("/health", get(handle_health))
-            .fallback(handle_fallback)
-            .with_state(state)
-            .layer(
-                tower_http::cors::CorsLayer::new()
-                    .allow_origin(tower_http::cors::Any)
-                    .allow_methods([
-                        axum::http::Method::GET,
-                        axum::http::Method::POST,
-                        axum::http::Method::OPTIONS,
-                    ])
-                    .allow_headers(tower_http::cors::Any),
-            )
-            .layer(tower_http::trace::TraceLayer::new_for_http());
+        let app = router(state);
 
         let listener = tokio::net::TcpListener::bind(&self.config.bind)
             .await

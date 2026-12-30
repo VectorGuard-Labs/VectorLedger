@@ -27,6 +27,9 @@ vledger-sql         = { workspace = true }
 vledger-wal         = { workspace = true }
 vledger-replication = { workspace = true }
 vledger-audit       = { workspace = true }
+vledger-foureyes    = { workspace = true }
+vledger-compliance  = { workspace = true }
+vledger-license     = { workspace = true }
 tokio           = { workspace = true }
 tokio-util      = { workspace = true }
 rustls          = { workspace = true }
@@ -50,4 +53,5 @@ reqwest         = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+vledger-ledger = { workspace = true, features = ["self-test"] }
 tokio    = { workspace = true, features = ["macros", "rt-multi-thread"] }
