@@ -4,7 +4,7 @@
 
 VectorLedger is a purpose-built, append-only financial ledger written entirely in Rust. Every journal entry is linked by a tamper-evident BLAKE3 hash chain, every page of data is encrypted at rest with AES-256-GCM, and every query result can carry a cryptographic Merkle proof proving the returned data has not been modified since it was written. Historical tampering is **cryptographically detectable** — any modification to a past record invalidates every hash in the chain from that point forward.
 
-Built by [VectorGuard Labs](https://vectorguardlabs.com) · **Version 2.2.5** · License: BUSL-1.1
+Built by [VectorGuard Labs](https://vectorguardlabs.com) · **Version 2.3.0** · License: BUSL-1.1
 
 ---
 
@@ -180,16 +180,16 @@ irm https://raw.githubusercontent.com/VectorGuard-Labs/VectorLedger/main/install
 
 ### Option 2 — Download a release binary
 
-Pre-built binaries for v2.2.5 are available on the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v2.2.5):
+Pre-built binaries for v2.3.0 are available on the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v2.3.0):
 
 | Platform | Filename | wget |
 |---|---|---|
-| Linux x86_64 (glibc) | `vledger-v2.2.5-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.2.5/vledger-v2.2.5-linux-x86_64.tar.gz` |
-| Linux x86_64 **musl** (fully static) | `vledger-v2.2.5-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.2.5/vledger-v2.2.5-linux-x86_64-musl.tar.gz` |
-| Linux ARM64 (glibc) | `vledger-v2.2.5-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.2.5/vledger-v2.2.5-linux-aarch64.tar.gz` |
-| Linux ARM64 **musl** (fully static) | `vledger-v2.2.5-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.2.5/vledger-v2.2.5-linux-aarch64-musl.tar.gz` |
-| macOS x86_64 | `vledger-v2.2.5-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.2.5/vledger-v2.2.5-macos-x86_64.tar.gz` |
-| macOS ARM64 (Apple Silicon) | `vledger-v2.2.5-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.2.5/vledger-v2.2.5-macos-aarch64.tar.gz` |
+| Linux x86_64 (glibc) | `vledger-v2.3.0-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.3.0/vledger-v2.3.0-linux-x86_64.tar.gz` |
+| Linux x86_64 **musl** (fully static) | `vledger-v2.3.0-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.3.0/vledger-v2.3.0-linux-x86_64-musl.tar.gz` |
+| Linux ARM64 (glibc) | `vledger-v2.3.0-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.3.0/vledger-v2.3.0-linux-aarch64.tar.gz` |
+| Linux ARM64 **musl** (fully static) | `vledger-v2.3.0-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.3.0/vledger-v2.3.0-linux-aarch64-musl.tar.gz` |
+| macOS x86_64 | `vledger-v2.3.0-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.3.0/vledger-v2.3.0-macos-x86_64.tar.gz` |
+| macOS ARM64 (Apple Silicon) | `vledger-v2.3.0-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.3.0/vledger-v2.3.0-macos-aarch64.tar.gz` |
 
 > **musl builds** (`*-musl`) are fully statically linked — no glibc dependency. Use them for Alpine Linux, distroless containers, or any system with an older or non-standard libc.
 
@@ -197,15 +197,15 @@ Each release is accompanied by a checksums file and a CycloneDX SBOM. Verify bef
 
 ```bash
 # Verify SHA-256 checksum
-sha256sum -c vledger-v2.2.5-checksums.txt
+sha256sum -c vledger-v2.3.0-checksums.txt
 
 # Verify cosign signature (keyless OIDC)
 cosign verify-blob \
-  --certificate vledger-v2.2.5-checksums.txt.sig.pem \
-  --signature   vledger-v2.2.5-checksums.txt.sig \
-  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v2.2.5" \
+  --certificate vledger-v2.3.0-checksums.txt.sig.pem \
+  --signature   vledger-v2.3.0-checksums.txt.sig \
+  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v2.3.0" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  vledger-v2.2.5-checksums.txt
+  vledger-v2.3.0-checksums.txt
 ```
 
 ### Option 3 — Build from source
@@ -652,7 +652,7 @@ See [OPERATIONS.md § Local AI Agent (Ollama)](OPERATIONS.md#local-ai-agent-olla
 
 ```bash
 curl http://127.0.0.1:3000/health
-# {"ok":true,"service":"vledger-mcp","version":"2.2.5","tools":21,
+# {"ok":true,"service":"vledger-mcp","version":"2.3.0","tools":21,
 #  "agent_queries_used":3,"agent_query_counter_verified":true,"agent_queries_limit":100,
 #  "agent_queries_remaining":97,"active_sessions":1,"session_timeout_secs":1800,
 #  "session_max_age_secs":7200}
@@ -921,7 +921,7 @@ vledger-bench \
 
 ## Changelog
 
-### Unreleased
+### v2.3.0
 
 - **Pricing tiers:** the tiers are now Free, Growth ($2,499/mo), Enterprise ($9,999/mo), and Enterprise Plus ($14,999/mo). The Starter tier is retired: a `license.json` with `"tier": "starter"` is rejected with a message to request a replacement license, and the node runs as Free. Pgwire and agentic AI now start at Growth, and Free's agent-query fallback limit is Growth's (100).
 - **Node limits:** the replication primary now enforces a per-tier replica cap (Growth 1, Enterprise 4, Enterprise Plus 9). The `multi_node` license feature is removed; licenses that still list it load normally.

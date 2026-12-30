@@ -621,15 +621,15 @@ Every release is:
 **Verify a release:**
 ```bash
 # Verify checksum
-sha256sum -c vledger-v2.2.5-checksums.txt
+sha256sum -c vledger-v2.3.0-checksums.txt
 
 # Verify cosign signature
 cosign verify-blob \
-  --certificate vledger-v2.2.5-checksums.txt.sig.pem \
-  --signature   vledger-v2.2.5-checksums.txt.sig \
-  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v2.2.5" \
+  --certificate vledger-v2.3.0-checksums.txt.sig.pem \
+  --signature   vledger-v2.3.0-checksums.txt.sig \
+  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v2.3.0" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  vledger-v2.2.5-checksums.txt
+  vledger-v2.3.0-checksums.txt
 ```
 
 ---
