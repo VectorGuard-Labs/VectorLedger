@@ -26,6 +26,12 @@ use tracing::debug;
 
 use std::sync::Arc;
 
+use crate::entry_tools::{
+    chain_link_sql, entry_status_sql, render_entry_status, render_verify_entry, sequence_arg,
+    verify_entry_sql, Table, VerifyEntryRows,
+};
+use crate::evidence_tools::network_mode_unavailable;
+
 // Maximum response frame size accepted from the vledger server.
 // Matches MAX_LINE_BYTES in vledger-server/src/handler.rs (inbound cap) but
 // applied here as the outbound cap on the MCP client side.
@@ -1588,8 +1594,51 @@ pub async fn dispatch_tool_network(
             Ok(ok_text(out))
         }
 
+        "verify_entry" => {
+            let sequence = sequence_arg(args)?;
+            match fetch_verify_tables_network(sequence, conn).await {
+                Ok((verify, this_link, prev_link)) => Ok(render_verify_entry(&VerifyEntryRows {
+                    sequence,
+                    verify: &verify,
+                    this_link: &this_link,
+                    prev_link: prev_link.as_ref(),
+                })),
+                Err(e) => Ok(err_text(format!("Entry verification failed: {e}"))),
+            }
+        }
+
+        "get_entry_status" => {
+            let sequence = sequence_arg(args)?;
+            match fetch_table_network(&entry_status_sql(sequence), conn).await {
+                Ok(table) => Ok(render_entry_status(sequence, &table)),
+                Err(e) => Ok(err_text(format!("Entry status query failed: {e}"))),
+            }
+        }
+
+        "get_inclusion_proof" | "run_compliance_check" | "query_audit_log" => {
+            Ok(network_mode_unavailable(name))
+        }
+
         other => anyhow::bail!("Unknown tool: {other}"),
     }
+}
+
+async fn fetch_table_network(sql: &str, conn: &NetworkConnection) -> Result<Table> {
+    Table::from_wire(&conn.execute_sql(sql).await?)
+}
+
+/// Network-mode counterpart of the direct-mode fetch in `tools.rs`.
+async fn fetch_verify_tables_network(
+    sequence: u64,
+    conn: &NetworkConnection,
+) -> Result<(Table, Table, Option<Table>)> {
+    let verify = fetch_table_network(&verify_entry_sql(sequence), conn).await?;
+    let this_link = fetch_table_network(&chain_link_sql(sequence), conn).await?;
+    let prev_link = match sequence {
+        1 => None,
+        _ => Some(fetch_table_network(&chain_link_sql(sequence - 1), conn).await?),
+    };
+    Ok((verify, this_link, prev_link))
 }
 
 // ── Helper trait for default JSON ─────────────────────────────────────────────

@@ -3886,18 +3886,7 @@ async fn cmd_audit_export(
     // of what the caller requests. A caller cannot bypass this by omitting
     // --from; the cap is applied to TimeRange::all() as well.
     let license = vledger_license::LicenseStore::load_or_free(data_dir);
-    let unlimited = license.has_feature(&vledger_license::Feature::AuditExportUnlimited);
-
-    // Days the caller is allowed to look back from now.
-    let max_days: Option<i64> = if unlimited {
-        None // no cap
-    } else {
-        match license.tier {
-            vledger_license::LicenseTier::Starter => Some(90),
-            // Free tier (and any unknown/downgraded tier) — 30 days.
-            _ => Some(30),
-        }
-    };
+    let max_days = license.audit_lookback_days();
 
     let log_path = data_dir.join("audit").join("audit.log");
     if !log_path.exists() {

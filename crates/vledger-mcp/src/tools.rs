@@ -10,12 +10,25 @@
 //! `find_policy_violations`— entries that break configurable financial rules
 //! `summarize_period`      — natural-language period summary with key metrics
 //! `audit_report`          — cryptographic audit evidence narrative for a period
+//!
+//! ## Single-entry and evidence tools
+//! `verify_entry`, `get_entry_status` — see [`crate::entry_tools`]
+//! `get_inclusion_proof`, `run_compliance_check`, `query_audit_log`
+//! — see [`crate::evidence_tools`]
 
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
 use serde_json::{json, Value};
 
+use crate::entry_tools::{
+    chain_link_sql, entry_status_sql, render_entry_status, render_verify_entry, sequence_arg,
+    verify_entry_sql, Table, VerifyEntryRows,
+};
+use crate::evidence_tools::{
+    tool_get_inclusion_proof, tool_query_audit_log, tool_run_compliance_check,
+};
 use vledger_ledger::LedgerStore;
 use vledger_server::auth::{check_plan_privilege, Session};
 use vledger_sql::{
@@ -29,11 +42,15 @@ use vledger_sql::{
 // ── Public entry point ────────────────────────────────────────────────────────
 
 /// Route a `tools/call` request to the correct handler.
+///
+/// `data_dir` is the directory the ledger was opened from; the audit log and
+/// compliance tools read their evidence from it.
 pub fn dispatch_tool(
     name: &str,
     args: &Value,
     ledger: &Arc<RwLock<LedgerStore>>,
     session: &Session,
+    data_dir: &Path,
 ) -> Result<Value> {
     match name {
         // Low-level tools
@@ -44,6 +61,12 @@ pub fn dispatch_tool(
         "query_ledger_lines" => tool_query_ledger_lines(args, ledger, session),
         "verify_chain" => tool_verify_chain(args, ledger, session),
         "merkle_root" => tool_merkle_root(args, ledger, session),
+        // Single-entry and evidence tools
+        "verify_entry" => tool_verify_entry(args, ledger, session),
+        "get_entry_status" => tool_get_entry_status(args, ledger, session),
+        "get_inclusion_proof" => tool_get_inclusion_proof(args, ledger, session),
+        "run_compliance_check" => tool_run_compliance_check(args, data_dir, session),
+        "query_audit_log" => tool_query_audit_log(args, data_dir, session),
         // High-order financial reasoning tools
         "explain_balance" => tool_explain_balance(args, ledger, session),
         "reconcile_account" => tool_reconcile_account(args, ledger, session),
@@ -402,6 +425,57 @@ fn tool_merkle_root(
     match run_sql(&sql, ledger, session) {
         Ok(result) => Ok(ok_text(result_to_text(&result))),
         Err(e) => Ok(err_text(format!("Merkle root computation failed: {e}"))),
+    }
+}
+
+// ── Single-entry tools ───────────────────────────────────────────────────────
+
+fn fetch_table(sql: &str, ledger: &Arc<RwLock<LedgerStore>>, session: &Session) -> Result<Table> {
+    run_sql(sql, ledger, session).map(|result| Table::from_query_result(&result))
+}
+
+/// Fetch the VERIFY_ENTRY result, the entry's link hashes, and (after the
+/// first entry) its predecessor's link hashes.
+fn fetch_verify_tables(
+    sequence: u64,
+    ledger: &Arc<RwLock<LedgerStore>>,
+    session: &Session,
+) -> Result<(Table, Table, Option<Table>)> {
+    let verify = fetch_table(&verify_entry_sql(sequence), ledger, session)?;
+    let this_link = fetch_table(&chain_link_sql(sequence), ledger, session)?;
+    let prev_link = match sequence {
+        1 => None,
+        _ => Some(fetch_table(&chain_link_sql(sequence - 1), ledger, session)?),
+    };
+    Ok((verify, this_link, prev_link))
+}
+
+fn tool_verify_entry(
+    args: &Value,
+    ledger: &Arc<RwLock<LedgerStore>>,
+    session: &Session,
+) -> Result<Value> {
+    let sequence = sequence_arg(args)?;
+    match fetch_verify_tables(sequence, ledger, session) {
+        Ok((verify, this_link, prev_link)) => Ok(render_verify_entry(&VerifyEntryRows {
+            sequence,
+            verify: &verify,
+            this_link: &this_link,
+            prev_link: prev_link.as_ref(),
+        })),
+        Err(e) => Ok(err_text(format!("Entry verification failed: {e}"))),
+    }
+}
+
+fn tool_get_entry_status(
+    args: &Value,
+    ledger: &Arc<RwLock<LedgerStore>>,
+    session: &Session,
+) -> Result<Value> {
+    let sequence = sequence_arg(args)?;
+    match fetch_table(&entry_status_sql(sequence), ledger, session) {
+        Ok(table) => Ok(render_entry_status(sequence, &table)),
+        Err(e) => Ok(err_text(format!("Entry status query failed: {e}"))),
     }
 }
 
@@ -1947,12 +2021,13 @@ mod tests {
 
     #[test]
     fn unknown_tools_are_rejected() {
-        let (_dir, _ledger) = ledger();
+        let (dir, ledger) = ledger();
         let err = dispatch_tool(
             "delete_everything",
             &json!({}),
-            &_ledger,
+            &ledger,
             &session(Role::Admin),
+            dir.path(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("Unknown tool"), "{err}");
@@ -2029,7 +2104,7 @@ mod tests {
 
     #[test]
     fn post_entry_rejects_non_positive_amounts() {
-        let (_dir, ledger) = ledger();
+        let (dir, ledger) = ledger();
         for amount in [0, -1, -100] {
             let result = dispatch_tool(
                 "post_entry",
@@ -2042,6 +2117,7 @@ mod tests {
                 }),
                 &ledger,
                 &session(Role::Operator),
+                dir.path(),
             )
             .unwrap();
             assert_eq!(result["isError"], Value::Bool(true), "amount {amount}");
@@ -2051,15 +2127,21 @@ mod tests {
 
     #[test]
     fn post_entry_requires_its_mandatory_arguments() {
-        let (_dir, ledger) = ledger();
-        let err =
-            dispatch_tool("post_entry", &json!({}), &ledger, &session(Role::Operator)).unwrap_err();
+        let (dir, ledger) = ledger();
+        let err = dispatch_tool(
+            "post_entry",
+            &json!({}),
+            &ledger,
+            &session(Role::Operator),
+            dir.path(),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("description"), "{err}");
     }
 
     #[test]
     fn read_only_sessions_cannot_write_through_tools() {
-        let (_dir, ledger) = ledger();
+        let (dir, ledger) = ledger();
         let result = dispatch_tool(
             "post_entry",
             &json!({
@@ -2071,6 +2153,7 @@ mod tests {
             }),
             &ledger,
             &session(Role::ReadOnly),
+            dir.path(),
         )
         .unwrap();
 

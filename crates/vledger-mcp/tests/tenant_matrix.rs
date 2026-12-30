@@ -1,8 +1,9 @@
 //! Tenant matrix regression test for the MCP direct-mode tool surface.
 //!
-//! Every MCP tool ultimately runs SQL through `Executor`; this test proves the
-//! session's domain filter is applied there too, so an agent session cannot
-//! read or write another tenant's data.
+//! Most MCP tools run SQL through `Executor`; `get_inclusion_proof`,
+//! `run_compliance_check`, and `query_audit_log` read the ledger or the data
+//! directory directly. These tests prove a domain-restricted session cannot
+//! read or write another tenant's data through either path.
 
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
@@ -70,16 +71,26 @@ fn text(result: &Value) -> String {
         .to_string()
 }
 
-fn query(ledger: &Arc<RwLock<LedgerStore>>, session: &Session, sql: &str) -> Value {
-    dispatch_tool("query_ledger", &json!({ "sql": sql }), ledger, session).unwrap()
+fn call(
+    dir: &TempDir,
+    ledger: &Arc<RwLock<LedgerStore>>,
+    session: &Session,
+    tool: &str,
+    args: Value,
+) -> Value {
+    dispatch_tool(tool, &args, ledger, session, dir.path()).unwrap()
+}
+
+fn query(dir: &TempDir, ledger: &Arc<RwLock<LedgerStore>>, session: &Session, sql: &str) -> Value {
+    call(dir, ledger, session, "query_ledger", json!({ "sql": sql }))
 }
 
 #[test]
 fn mcp_tools_only_expose_the_callers_tenant() {
-    let (_dir, ledger) = setup();
+    let (dir, ledger) = setup();
     let alice = session("alice", Some("tenant-a"));
 
-    let result = query(&ledger, &alice, "SELECT domain FROM ledger");
+    let result = query(&dir, &ledger, &alice, "SELECT domain FROM ledger");
     let output = text(&result);
     assert!(output.contains("tenant-a"), "own tenant missing: {output}");
     assert!(
@@ -88,6 +99,7 @@ fn mcp_tools_only_expose_the_callers_tenant() {
     );
 
     let result = query(
+        &dir,
         &ledger,
         &alice,
         "SELECT * FROM ledger WHERE domain = 'tenant-b'",
@@ -98,7 +110,7 @@ fn mcp_tools_only_expose_the_callers_tenant() {
         "cross-tenant predicate returned data: {output}"
     );
 
-    let result = query(&ledger, &alice, "SELECT COUNT(*) FROM ledger");
+    let result = query(&dir, &ledger, &alice, "SELECT COUNT(*) FROM ledger");
     assert!(
         text(&result).contains('1'),
         "aggregate must only count own-tenant rows: {}",
@@ -108,7 +120,7 @@ fn mcp_tools_only_expose_the_callers_tenant() {
 
 #[test]
 fn mcp_post_entry_cannot_write_to_another_tenant() {
-    let (_dir, ledger) = setup();
+    let (dir, ledger) = setup();
     let alice = session("alice", Some("tenant-a"));
 
     let result = dispatch_tool(
@@ -123,6 +135,7 @@ fn mcp_post_entry_cannot_write_to_another_tenant() {
         }),
         &ledger,
         &alice,
+        dir.path(),
     )
     .unwrap();
 
@@ -135,10 +148,73 @@ fn mcp_post_entry_cannot_write_to_another_tenant() {
 
     // The rejected write must not have created a tenant-b entry.
     let bob = session("bob", Some("tenant-b"));
-    let result = query(&ledger, &bob, "SELECT COUNT(*) FROM ledger");
+    let result = query(&dir, &ledger, &bob, "SELECT COUNT(*) FROM ledger");
     assert!(
         text(&result).contains('1'),
         "tenant-b must still have exactly its seeded entry: {}",
         text(&result)
     );
+}
+
+/// Entry 1 belongs to tenant-a and entry 2 to tenant-b (see `setup`).
+#[test]
+fn single_entry_tools_hide_other_tenants_entries() {
+    let (dir, ledger) = setup();
+    let alice = session("alice", Some("tenant-a"));
+
+    for tool in ["verify_entry", "get_entry_status"] {
+        let own = call(&dir, &ledger, &alice, tool, json!({ "sequence": 1 }));
+        assert_eq!(
+            own["isError"],
+            Value::Bool(false),
+            "{tool} own entry: {}",
+            text(&own)
+        );
+
+        let other = call(&dir, &ledger, &alice, tool, json!({ "sequence": 2 }));
+        assert_eq!(
+            other["isError"],
+            Value::Bool(true),
+            "{tool} must hide entry 2"
+        );
+        assert!(
+            !text(&other).contains("tenant-b"),
+            "{tool} leaked another tenant: {}",
+            text(&other)
+        );
+    }
+
+    let proof = call(
+        &dir,
+        &ledger,
+        &alice,
+        "get_inclusion_proof",
+        json!({ "sequence": 2, "from_seq": 1, "to_seq": 2 }),
+    );
+    assert_eq!(
+        proof["isError"],
+        Value::Bool(true),
+        "proof for entry 2 must be refused"
+    );
+    assert!(text(&proof).contains("not found"), "{}", text(&proof));
+}
+
+#[test]
+fn evidence_tools_refuse_domain_restricted_sessions() {
+    let (dir, ledger) = setup();
+    let mut alice = session("alice", Some("tenant-a"));
+    alice.role = Role::Auditor;
+
+    for (tool, args) in [
+        ("query_audit_log", json!({})),
+        ("run_compliance_check", json!({ "standard": "soc2" })),
+    ] {
+        let result = call(&dir, &ledger, &alice, tool, args);
+        assert_eq!(result["isError"], Value::Bool(true), "{tool}");
+        assert!(
+            text(&result).contains("restricted to domain 'tenant-a'"),
+            "{tool}: {}",
+            text(&result)
+        );
+    }
 }

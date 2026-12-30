@@ -270,6 +270,20 @@ impl LicenseStore {
         self.features.contains(feature) || self.tier.default_features().contains(feature)
     }
 
+    /// How many days back this license may read the audit log.
+    ///
+    /// Returns `None` when the license grants `AuditExportUnlimited`.
+    /// Otherwise Starter may read 90 days and every other tier 30 days.
+    pub fn audit_lookback_days(&self) -> Option<i64> {
+        if self.has_feature(&Feature::AuditExportUnlimited) {
+            return None;
+        }
+        match self.tier {
+            LicenseTier::Starter => Some(90),
+            LicenseTier::Free | LicenseTier::Growth | LicenseTier::Enterprise => Some(30),
+        }
+    }
+
     /// Returns true when another license grants the same effective
     /// entitlements.
     ///

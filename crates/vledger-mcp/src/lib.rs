@@ -29,6 +29,8 @@
 //! ```
 
 pub mod counter;
+mod entry_tools;
+mod evidence_tools;
 pub mod network;
 pub mod tools;
 
@@ -165,6 +167,8 @@ pub(crate) struct AppState {
     pub last_initialize: Arc<Mutex<Option<std::time::Instant>>>,
     /// Session idle timeout in seconds.
     pub session_timeout_secs: u64,
+    /// Data directory holding the audit log, license, and compliance evidence.
+    pub data_dir: std::path::PathBuf,
 }
 
 // ── MCP tool registry ─────────────────────────────────────────────────────────
@@ -196,6 +200,15 @@ You can call the following tools:
 ### Integrity tools
 - verify_chain        — Verify cryptographic hash chain integrity
 - merkle_root         — Compute a BLAKE3 Merkle commitment over a sequence range
+- verify_entry        — Verify one entry's hashes and its link to the previous entry
+- get_inclusion_proof — Merkle inclusion proof for one entry within a sequence range
+
+### Entry lifecycle
+- get_entry_status    — Effective status, approval, and reversal links for one entry
+
+### Compliance and audit (admin/auditor role, direct mode only)
+- run_compliance_check — Evaluate SOC 2 or PCI-DSS controls with evidence
+- query_audit_log      — Recent audit events (logins, queries, writes) with chain check
 
 ### Financial reasoning tools (use these for complex questions)
 - explain_balance      — Why is an account at its current balance?
@@ -251,6 +264,18 @@ You can call the following tools:
 
 "Is the ledger intact / has it been tampered with?"
 → Call verify_chain() — if result contains 'OK' the chain is intact
+
+"Has entry #N been altered?" / "Is entry #N still valid?"
+→ Call verify_entry(sequence=N), then get_entry_status(sequence=N)
+
+"Prove to the auditor that entry #N is in the committed set X–Y"
+→ Call merkle_root(from_seq=X, to_seq=Y), then get_inclusion_proof(sequence=N, from_seq=X, to_seq=Y)
+
+"Are we SOC 2 / PCI-DSS compliant?"
+→ Call run_compliance_check(standard='soc2' or 'pci-dss')
+
+"Who logged in / posted entries yesterday?"
+→ Call query_audit_log with from/to and event_type ('auth_event', 'entry_posted', …)
 
 "What is the Merkle root / cryptographic commitment for entries X to Y?"
 → Call merkle_root(from_seq=X, to_seq=Y)
@@ -417,6 +442,86 @@ pub fn tool_list() -> Value {
                         "to_seq":   { "type": "integer", "description": "Last entry sequence (inclusive)." }
                     },
                     "required": ["from_seq", "to_seq"]
+                }
+            },
+            // ── Single-entry and evidence tools ──────────────────────────
+            {
+                "name": "verify_entry",
+                "description": "Verify one entry: recompute its content and chain hashes and check \
+                                that its prev_hash equals the previous entry's chain_hash. Faster \
+                                than verify_chain when investigating a single transaction.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sequence": { "type": "integer", "description": "Entry sequence number (1 or greater)." }
+                    },
+                    "required": ["sequence"]
+                }
+            },
+            {
+                "name": "get_entry_status",
+                "description": "Show one entry's effective lifecycle status (Posted, Reversed, \
+                                Reversal, Pending, Settled, Failed), who approved it, and which \
+                                entry reversed it or which entry it reverses.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sequence": { "type": "integer", "description": "Entry sequence number (1 or greater)." }
+                    },
+                    "required": ["sequence"]
+                }
+            },
+            {
+                "name": "get_inclusion_proof",
+                "description": "Return a Merkle inclusion proof that an entry belongs to a sequence \
+                                range. The proof resolves to the root merkle_root returns for the same \
+                                range, so an auditor holding that root can verify it offline. Direct \
+                                mode only.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sequence": { "type": "integer", "description": "Entry to prove." },
+                        "from_seq": { "type": "integer", "description": "First sequence of the committed range (inclusive)." },
+                        "to_seq":   { "type": "integer", "description": "Last sequence of the committed range (inclusive)." }
+                    },
+                    "required": ["sequence", "from_seq", "to_seq"]
+                }
+            },
+            {
+                "name": "run_compliance_check",
+                "description": "Evaluate SOC 2 or PCI-DSS controls against this installation and \
+                                return PASS/FAIL/WARN evidence per control. Requires the admin or \
+                                auditor role, an unrestricted session, and the compliance_report \
+                                license feature. Direct mode only.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "standard": { "type": "string", "enum": ["soc2", "pci-dss"], "description": "Standard to evaluate." },
+                        "from":     { "type": "string", "description": "Period start, YYYY-MM-DD or RFC 3339 (default: 90 days ago)." },
+                        "to":       { "type": "string", "description": "Period end, YYYY-MM-DD or RFC 3339 (default: now)." }
+                    },
+                    "required": ["standard"]
+                }
+            },
+            {
+                "name": "query_audit_log",
+                "description": "Return the most recent audit log events (logins, queries, posted \
+                                entries, key rotations, backups) and verify the audit log's own hash \
+                                chain. Requires the admin or auditor role and an unrestricted \
+                                session. The license tier limits how far back it reads. Direct \
+                                mode only.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "from":       { "type": "string",  "description": "Start, YYYY-MM-DD or RFC 3339 (optional)." },
+                        "to":         { "type": "string",  "description": "End, YYYY-MM-DD or RFC 3339 (optional)." },
+                        "event_type": {
+                            "type": "string",
+                            "enum": evidence_tools::AUDIT_EVENT_TYPES,
+                            "description": "Only return this event type (optional)."
+                        },
+                        "limit":      { "type": "integer", "description": "Max events, most recent first kept (default 100, max 1000)." }
+                    }
                 }
             },
             // ── High-order financial reasoning tools ─────────────────────
@@ -668,7 +773,7 @@ async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
         "ok": true,
         "service": "vledger-mcp",
         "version": env!("CARGO_PKG_VERSION"),
-        "tools": 15,
+        "tools": tool_list()["tools"].as_array().map_or(0, Vec::len),
         "agent_queries_used": counter.count(),
         "agent_queries_limit": if counter.limit() == 0 {
             serde_json::Value::String("unlimited".into())
@@ -764,7 +869,7 @@ async fn dispatch(state: AppState, req: JsonRpcRequest) -> Result<Value> {
                 network::dispatch_tool_network(tool_name, args, net).await
             } else if let (Some(ref ledger), Some(ref session)) = (&state.ledger, &state.session) {
                 // Direct mode: access data directory
-                tools::dispatch_tool(tool_name, args, ledger, session)
+                tools::dispatch_tool(tool_name, args, ledger, session, &state.data_dir)
             } else {
                 anyhow::bail!("MCP server has no ledger connection")
             }
@@ -869,6 +974,7 @@ impl McpServer {
                 run_counter,
                 last_initialize: Arc::new(Mutex::new(None)),
                 session_timeout_secs: self.config.session_timeout_secs,
+                data_dir: self.config.data_dir.clone(),
             }
         } else {
             let session = Arc::new(
@@ -887,6 +993,7 @@ impl McpServer {
                 run_counter,
                 last_initialize: Arc::new(Mutex::new(None)),
                 session_timeout_secs: self.config.session_timeout_secs,
+                data_dir: self.config.data_dir.clone(),
             }
         };
 
