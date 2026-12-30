@@ -192,12 +192,12 @@ enum Commands {
         /// SQL statement to run (omit for interactive REPL).
         #[arg(short, long)]
         query: Option<String>,
-        /// Ask a natural-language question and let an LLM translate it to SQL.
+        /// Ask a natural-language question and let a local Ollama model
+        /// translate it to SQL.
         ///
-        /// Requires OPENAI_API_KEY to be set in the environment.
-        /// Optionally set OPENAI_MODEL (default: gpt-4o) and
-        /// OPENAI_BASE_URL (default: https://api.openai.com/v1) to use a
-        /// different model or a compatible endpoint (e.g. Ollama, Groq).
+        /// Uses only the local Ollama server at http://127.0.0.1:11434 —
+        /// nothing is sent to a hosted AI provider. Pull the model first,
+        /// e.g. `ollama pull qwen3.5:9b`.
         ///
         /// Examples:
         ///   vledger sql --ask "show me all payments over $10,000 last week"
@@ -205,6 +205,9 @@ enum Commands {
         ///   vledger sql --ask "list the last 5 failed transactions"
         #[arg(long)]
         ask: Option<String>,
+        /// Local Ollama model used by --ask.
+        #[arg(long, default_value = APPROVED_LOCAL_MODELS[0], value_parser = APPROVED_LOCAL_MODELS)]
+        model: String,
         /// Username to authenticate with.
         /// Falls back to VLEDGER_CLI_USER environment variable.
         #[arg(short, long)]
@@ -248,10 +251,10 @@ enum Commands {
     /// these tools: query_ledger, post_entry, get_balance, list_accounts,
     /// query_ledger_lines, verify_chain, merkle_root.
     ///
-    /// Any MCP-capable client (Claude Desktop, Cursor, Kiro, etc.) can be
-    /// pointed at this server by adding it to its MCP config:
+    /// Agentic AI uses local Ollama models only (granite4.2:8b, qwen3.5:9b,
+    /// gemma4:e4b, gpt-oss:20b) via the bundled bridge script:
     ///
-    ///   { "url": "http://127.0.0.1:3000/sse" }
+    ///   python3 mcp-ollama.py --model qwen3.5:9b
     ///
     /// Requires VLEDGER_CLI_USER / VLEDGER_CLI_PASSWORD or --username /
     /// --password for authentication against the local user store.
@@ -949,6 +952,7 @@ async fn main() -> Result<()> {
         Commands::Sql {
             query,
             ask,
+            model,
             username,
             password,
             server,
@@ -957,7 +961,7 @@ async fn main() -> Result<()> {
             cmd_sql(
                 &cli.data_dir,
                 query.as_deref(),
-                ask.as_deref(),
+                ask.as_deref().map(|question| (question, model.as_str())),
                 username.as_deref(),
                 password.as_deref(),
                 server.as_deref(),
@@ -2186,26 +2190,27 @@ SELECT MERKLE_ROOT(seq)             -- root for a single entry
    before constructing any INSERT INTO ledger statement.
 "#;
 
-/// Translate a natural-language question to a VectorLedger SQL statement
-/// using an OpenAI-compatible chat completions endpoint.
-///
-/// Configuration via environment variables:
-///   OPENAI_API_KEY   — required
-///   OPENAI_MODEL     — optional, default "gpt-4o"
-///   OPENAI_BASE_URL  — optional, default "https://api.openai.com/v1"
-async fn translate_nl_to_sql(question: &str) -> Result<String> {
-    let api_key = std::env::var("OPENAI_API_KEY").map_err(|_| {
-        anyhow::anyhow!(
-            "OPENAI_API_KEY is not set.\n\
-             Export it before using --ask:\n\
-             \n  export OPENAI_API_KEY=sk-...\n"
-        )
-    })?;
+/// Local Ollama chat-completions endpoint used by `--ask`. Fixed to loopback
+/// so questions and schema context never leave this machine.
+const LOCAL_LLM_BASE_URL: &str = "http://127.0.0.1:11434/v1";
 
-    let model = std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o".to_string());
-    let base_url = std::env::var("OPENAI_BASE_URL")
-        .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+/// Local Ollama models approved for `--ask`. The first entry is the default.
+const APPROVED_LOCAL_MODELS: [&str; 4] =
+    ["qwen3.5:9b", "granite4.2:8b", "gemma4:e4b", "gpt-oss:20b"];
+
+/// Translate a natural-language question to a VectorLedger SQL statement
+/// using an approved model on the local Ollama server.
+///
+/// The client ignores proxy environment variables and refuses redirects so
+/// the request cannot be routed off the machine.
+async fn translate_nl_to_sql(question: &str, model: &str) -> Result<String> {
+    if !APPROVED_LOCAL_MODELS.contains(&model) {
+        anyhow::bail!(
+            "Model '{model}' is not approved for --ask. Choose one of: {}",
+            APPROVED_LOCAL_MODELS.join(", ")
+        );
+    }
+    let url = format!("{LOCAL_LLM_BASE_URL}/chat/completions");
 
     let body = serde_json::json!({
         "model": model,
@@ -2222,28 +2227,46 @@ async fn translate_nl_to_sql(question: &str) -> Result<String> {
         ]
     });
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("Failed to build local LLM HTTP client")?;
     let resp = client
         .post(&url)
-        .bearer_auth(&api_key)
         .json(&body)
         .send()
         .await
-        .context("Failed to reach LLM endpoint")?;
+        .with_context(|| {
+            format!(
+                "Failed to reach local Ollama at {LOCAL_LLM_BASE_URL}. \
+             Start it with `ollama serve` and pull the model with `ollama pull {model}`."
+            )
+        })?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        anyhow::bail!("LLM API returned {status}: {text}");
+        anyhow::bail!(
+            "Local Ollama returned {status} for model '{model}': {text}\n\
+             If the model is missing, run: ollama pull {model}"
+        );
     }
 
-    let json: serde_json::Value = resp.json().await.context("Invalid JSON from LLM API")?;
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .context("Invalid JSON from local Ollama")?;
+    extract_sql(&json, question)
+}
 
+/// Pull the SQL statement out of a chat-completions response, stripping
+/// markdown code fences and a trailing semicolon.
+fn extract_sql(json: &serde_json::Value, question: &str) -> Result<String> {
     let sql = json["choices"][0]["message"]["content"]
         .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Unexpected LLM response shape: {json}"))?
+        .ok_or_else(|| anyhow::anyhow!("Unexpected local LLM response shape: {json}"))?
         .trim()
-        // Strip markdown code fences that some models insert anyway.
         .trim_start_matches("```sql")
         .trim_start_matches("```")
         .trim_end_matches("```")
@@ -2252,7 +2275,7 @@ async fn translate_nl_to_sql(question: &str) -> Result<String> {
         .to_string();
 
     if sql.is_empty() {
-        anyhow::bail!("LLM returned an empty SQL statement for question: {question}");
+        anyhow::bail!("Local LLM returned an empty SQL statement for question: {question}");
     }
 
     Ok(sql)
@@ -2261,7 +2284,7 @@ async fn translate_nl_to_sql(question: &str) -> Result<String> {
 async fn cmd_sql(
     data_dir: &PathBuf,
     query: Option<&str>,
-    ask: Option<&str>,
+    ask: Option<(&str, &str)>,
     username: Option<&str>,
     password: Option<&str>,
     server: Option<&str>,
@@ -2271,7 +2294,7 @@ async fn cmd_sql(
     // before doing anything else so that both network and direct paths see
     // a plain SQL string.
     let translated;
-    let query: Option<&str> = if let Some(question) = ask {
+    let query: Option<&str> = if let Some((question, model)) = ask {
         // Gate --ask behind the AgenticAi license feature.
         let license = vledger_license::LicenseStore::load_or_free(data_dir);
         license
@@ -2286,7 +2309,7 @@ async fn cmd_sql(
                     license.tier
                 )
             })?;
-        translated = translate_nl_to_sql(question).await?;
+        translated = translate_nl_to_sql(question, model).await?;
         eprintln!("→ SQL: {translated}");
         Some(&translated)
     } else {
@@ -6867,5 +6890,66 @@ async fn cmd_ingest(
             "Unknown source connector: '{other}'\n\
              Supported connectors: banno"
         ),
+    }
+}
+
+#[cfg(test)]
+mod ask_tests {
+    use super::{extract_sql, translate_nl_to_sql, Cli, APPROVED_LOCAL_MODELS};
+    use clap::Parser;
+
+    #[test]
+    fn ask_model_defaults_to_qwen() {
+        let cli = Cli::try_parse_from(["vledger", "sql", "--ask", "q"]).unwrap();
+        let super::Commands::Sql { model, .. } = cli.command else {
+            panic!("expected sql command");
+        };
+        assert_eq!(model, "qwen3.5:9b");
+    }
+
+    #[test]
+    fn ask_model_accepts_every_approved_model() {
+        for name in APPROVED_LOCAL_MODELS {
+            assert!(
+                Cli::try_parse_from(["vledger", "sql", "--model", name]).is_ok(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn ask_model_rejects_hosted_and_cloud_models() {
+        for name in [
+            "gpt-4o",
+            "gpt-oss:20b-cloud",
+            "claude-opus-5-5",
+            "qwen3.5:9b ",
+        ] {
+            assert!(
+                Cli::try_parse_from(["vledger", "sql", "--model", name]).is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn translate_rejects_unapproved_model_before_any_request() {
+        let err = translate_nl_to_sql("q", "gpt-4o").await.unwrap_err();
+        assert!(err.to_string().contains("not approved"), "{err}");
+    }
+
+    #[test]
+    fn extract_sql_strips_fences_and_semicolon() {
+        let json = serde_json::json!({
+            "choices": [{ "message": { "content": "```sql\nSELECT * FROM accounts;\n```" } }]
+        });
+        assert_eq!(extract_sql(&json, "q").unwrap(), "SELECT * FROM accounts");
+    }
+
+    #[test]
+    fn extract_sql_rejects_empty_and_malformed_responses() {
+        let empty = serde_json::json!({ "choices": [{ "message": { "content": "```\n```" } }] });
+        assert!(extract_sql(&empty, "q").is_err());
+        assert!(extract_sql(&serde_json::json!({ "error": "x" }), "q").is_err());
     }
 }

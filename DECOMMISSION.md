@@ -273,7 +273,7 @@ crontab -l | grep -i vledger            # remove any backup/verify/ingest jobs
 
 Also remove:
 
-- MCP client configuration (for example `.mcp.json`, `.kiro/settings/mcp.json`, or the equivalents for other agent tools) on developer and agent machines.
+- MCP client configuration (for example scripts or services that run `mcp-ollama.py` against this deployment) on developer and agent machines.
 - The optional browser investigation gateway: stop `gateway/server.mjs`, remove any `vledger-gateway.service` unit, its environment file, and any deployment-specific local copies of `index.html`. Gateway sessions are in memory, so stopping the process discards them.
 - The service account (`vledger`) and its home or log directories, such as `/opt/vledger/logs`.
 - Firewall and security-group rules for the native listener (default `127.0.0.1:5433`), pgwire (`5432`), the MCP server (default `127.0.0.1:3000`), the browser gateway (default `127.0.0.1:8088`), metrics (default `127.0.0.1:9090`), and the replication port set in `replication.json`.
@@ -285,7 +285,6 @@ Also remove:
 - AWS: remove IAM roles and KMS grants VectorLedger used. Do **not** delete the KMS key yet (see 11.4).
 - PyHSM: remove the VectorLedger caller ID and mTLS client certificate; stop the socket or endpoint if nothing else uses it.
 - Banno / Jack Henry: revoke the OAuth client and delete `BANNO_*` values from every environment file (for example `/opt/vledger/auth/token.env`).
-- LLM keys for the AI features (`OPENAI_API_KEY`, `XAI_API_KEY`, and similar): revoke them at the provider.
 - TLS certificates and private keys issued for the server (a self-signed pair is generated into `keys/` at `vledger init`; CA-signed certificates live wherever you placed them).
 - Cancel the subscription with VectorGuard Labs (pavon@vectorguardlabs.com) so billing and renewal emails stop.
 

@@ -599,27 +599,22 @@ vledger sql --username admin --server 127.0.0.1:5433
 # Single query
 vledger sql --username admin --query "SELECT VERIFY_CHAIN()"
 
-# Natural-language query (AgenticAI license required)
-export OPENAI_API_KEY=sk-...
+# Natural-language query via local Ollama (AgenticAI license required)
+ollama pull qwen3.5:9b
 vledger sql --ask "show me all payments over \$10,000 last week"
 ```
 
 | Flag | Default | Description |
 |---|---|---|
 | `-q, --query <SQL>` | — | SQL statement (omit for REPL) |
-| `--ask <QUESTION>` | — | Natural-language query (requires `OPENAI_API_KEY`) |
+| `--ask <QUESTION>` | — | Natural-language query, translated by the local Ollama model |
+| `--model <MODEL>` | `qwen3.5:9b` | Local model for `--ask`: `qwen3.5:9b`, `granite4.2:8b`, `gemma4:e4b`, `gpt-oss:20b` |
 | `-u, --username <USER>` | — | Falls back to `VLEDGER_CLI_USER` env var |
 | `-p, --password <PASS>` | — | Falls back to `VLEDGER_CLI_PASSWORD` (interactive prompt preferred) |
 | `--server <HOST:PORT>` | `127.0.0.1:5433` | Running server address |
 | `--ca-cert <PATH>` | — | CA cert PEM for non-loopback TLS verification |
 
-Natural-language query environment variables:
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `OPENAI_API_KEY` | — | Required |
-| `OPENAI_MODEL` | `gpt-4o` | LLM model |
-| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Override for Ollama, Groq, etc. |
+`--ask` always uses the local Ollama server at `http://127.0.0.1:11434/v1`. The endpoint is fixed, proxy environment variables are ignored, and redirects are refused, so the question never leaves the machine. No API key is needed — pull the model first with `ollama pull <model>`.
 
 ---
 
@@ -1684,234 +1679,62 @@ vledger-mcp \
   --username admin
 ```
 
-### MCP Client Configuration
+### Local AI Agent (Ollama)
 
-Add to your AI assistant's MCP config:
+VectorLedger's agentic AI runs only on local models served by [Ollama](https://ollama.com). Prompts, tool results, and ledger data never leave the machine — no hosted frontier-model API is used.
 
-```json
-{
-  "mcpServers": {
-    "vledger": {
-      "url": "http://127.0.0.1:3000/sse"
-    }
-  }
-}
-```
+The bridge script `mcp-ollama.py` in the project root connects a local Ollama model to the VectorLedger MCP server. It accepts only these models:
 
-### AI Agent Configuration
+| Model | Pull command |
+|---|---|
+| `qwen3.5:9b` (default) | `ollama pull qwen3.5:9b` |
+| `granite4.2:8b` | `ollama pull granite4.2:8b` |
+| `gemma4:e4b` | `ollama pull gemma4:e4b` |
+| `gpt-oss:20b` | `ollama pull gpt-oss:20b` |
 
-The VectorLedger MCP server (`http://127.0.0.1:3000/sse`) works with any MCP-capable AI agent. Each agent stores its config in a different location. Start the MCP server first before connecting any agent.
+Start the MCP server first, then:
 
----
-
-#### Kiro
-
-**Config file:** `.kiro/settings/mcp.json` inside the project directory.
-
-```json
-{
-  "mcpServers": {
-    "vledger": {
-      "url": "http://127.0.0.1:3000/sse",
-      "disabled": false
-    }
-  }
-}
-```
-
-Kiro reads this file automatically when the workspace is opened. No restart required after saving.
-
----
-
-#### OpenCode
-
-**Config file:** `opencode.json` in the project root (project-level) **or** `~/.config/opencode/opencode.json` (global, applies to every project).
-
-The project-level file is recommended — it travels with the repo and is scoped to this project only.
-
-**Step 1 — Create `opencode.json` in the project root:**
-
-```jsonc
-{
-  "$schema": "https://opencode.ai/config.json",
-  "mcp": {
-    "servers": {
-      "vledger": {
-        "type": "remote",
-        "url": "http://127.0.0.1:3000/sse"
-      }
-    }
-  }
-}
-```
-
-OpenCode V2 uses `mcp.servers` with `type: "remote"`. Do not copy the bare `mcpServers` block used by Kiro/Claude — OpenCode does not read that shape.
-
-The VectorLedger MCP server has no OAuth or header authentication — it is a plain HTTP endpoint. If OpenCode prompts for authentication, set `"oauth": false` on the `vledger` entry.
-
-**Step 2 — Verify OpenCode picks it up:**
+**Step 1 — Start Ollama and pull a model:**
 
 ```bash
-# In the project directory
-opencode mcp list
+ollama serve            # skip if Ollama already runs as a background service
+ollama pull qwen3.5:9b
 ```
 
-You should see `✓ vledger connected`. In an OpenCode session, run `/mcps` to view the connection and its tools.
-
-**Notes:**
-- OpenCode V2 connects over HTTP with a Streamable-HTTP-style `POST` to the configured URL and does **not** fall back to the legacy `GET /sse` handshake for SSE-only servers. VectorLedger works because it also accepts JSON-RPC `POST` on `/sse` (the same path that supports Kiro V3). If that route is ever removed, OpenCode will stop connecting.
-- Tool names are prefixed with the server name, e.g. `vledger_verify_chain`. Under OpenCode's default Code Mode, tools are grouped under `tools.vledger.*`.
-- The `instructions` field returned by the server's `initialize` response is added to OpenCode's system prompt automatically, so the financial-domain guidance in `AGENT_SYSTEM_PROMPT` applies without extra configuration.
-
----
-
-#### Claude Code
-
-**Config file:** `.mcp.json` in the project root (project-level) **or** `~/.claude.json` (user-level, under the `mcpServers` key for a specific project path).
-
-The project-level file is recommended — it travels with the repo and is scoped to this project only.
-
-**Step 1 — Create `.mcp.json` in the project root:**
-
-```json
-{
-  "mcpServers": {
-    "vledger": {
-      "type": "sse",
-      "url": "http://127.0.0.1:3000/sse"
-    }
-  }
-}
-```
-
-**Step 2 — Verify Claude Code picks it up:**
+**Step 2 — Ask a question (single prompt):**
 
 ```bash
-# In the project directory, start Claude Code
-claude
-
-# Claude will prompt you to trust the .mcp.json file on first load.
-# Accept the trust dialog to activate the vledger MCP server.
+python3 mcp-ollama.py --model qwen3.5:9b "What is the balance of the CASH account?"
 ```
 
-**Step 3 — Confirm the server is available:**
-
-In a Claude Code session, run:
-```
-/mcp
-```
-You should see `vledger` listed as a connected server with 15 tools available.
-
----
-
-#### ChatGPT Codex (OpenAI Codex CLI)
-
-**Config file:** `~/.codex/config.json` (user-level, applies to all projects).
-
-**Step 1 — Edit `~/.codex/config.json`** and add the `mcpServers` block alongside your existing settings:
-
-```json
-{
-  "model": "gpt-5-2025-08-07",
-  "provider": "openai",
-  "history": {
-    "maxSize": 1000,
-    "saveHistory": true,
-    "sensitivePatterns": []
-  },
-  "mcpServers": {
-    "vledger": {
-      "type": "sse",
-      "url": "http://127.0.0.1:3000/sse"
-    }
-  }
-}
-```
-
-**Step 2 — Verify Codex picks it up:**
+**Step 3 — Or start an interactive session:**
 
 ```bash
-# Start Codex in the project directory
-codex
-
-# Codex will automatically connect to any mcpServers listed in config.json.
-# Ask it directly to confirm:
-# "What MCP tools do you have available?"
+python3 mcp-ollama.py --model gpt-oss:20b
+# > Verify the hash chain and tell me if the ledger is intact
+# > exit
 ```
+
+Each tool the model calls is printed to stderr as `→ tool: <name>`.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--model` | `qwen3.5:9b` | One of the four approved models above. Any other value is rejected. |
+| `--ollama-url` | `http://127.0.0.1:11434` | Ollama base URL. Must be a loopback address (`127.0.0.1`, `::1`, `localhost`). |
+| `--mcp-url` | `http://127.0.0.1:3000/message` | VectorLedger MCP JSON-RPC endpoint. |
+
+**Guarantees enforced by the script:**
+- The model must be one of the four approved names and already pulled locally; otherwise it exits with `ollama pull <model>` instructions. Ollama `*-cloud` model variants run on remote servers and are not accepted.
+- A non-loopback `--ollama-url` is refused, so requests cannot be routed to a remote inference host.
+- The script uses only the Python standard library (Python 3.10+) — nothing to install.
+- The `instructions` field from the server's `initialize` response (`AGENT_SYSTEM_PROMPT`) is used as the model's system prompt, so the financial-domain rules apply.
+- One script run (single prompt or interactive session) sends one `initialize`, i.e. one Agent Query.
 
 ---
 
-#### Cursor
+### Verifying the MCP Connection
 
-**Config file:** `~/.cursor/mcp.json` (user-level, applies across all Cursor projects).
-
-**Step 1 — Edit `~/.cursor/mcp.json`:**
-
-```json
-{
-  "mcpServers": {
-    "vledger": {
-      "url": "http://127.0.0.1:3000/sse"
-    }
-  }
-}
-```
-
-**Step 2 — Reload Cursor:**
-
-Open Cursor Settings → **MCP** tab. The `vledger` server should appear with a green status indicator. If it shows as disconnected, ensure the MCP server is running (`vledger mcp --bind 127.0.0.1:3000`) then click **Reconnect**.
-
-**Step 3 — Use it in Agent mode:**
-
-Switch Cursor to **Agent** mode (not Ask or Edit). The vledger tools will be available automatically. You can reference them explicitly:
-```
-Use the vledger MCP tools to show me the current balance of the CASH account.
-```
-
----
-
-#### Grok (xAI)
-
-Grok does not use a local config file for MCP. The MCP server is passed **per API request** in the `tools` array. A ready-to-use Python script is provided at `mcp-grok.py` in the project root.
-
-**Prerequisites:**
-
-```bash
-pip install openai
-export XAI_API_KEY=your_xai_api_key_here
-```
-
-**Usage:**
-
-```bash
-# Run the included helper script
-python mcp-grok.py
-
-# Or integrate into your own code:
-from openai import OpenAI
-
-client = OpenAI(api_key=os.environ["XAI_API_KEY"], base_url="https://api.x.ai/v1")
-
-response = client.responses.create(
-    model="grok-4.7",
-    input=[{"role": "user", "content": "What is the balance of the CASH account?"}],
-    tools=[{
-        "type": "mcp",
-        "server_url": "http://127.0.0.1:3000/sse",
-        "server_label": "vledger",
-        "server_description": "VectorLedger ledger operations, audit, compliance, and crypto tools.",
-    }],
-)
-print(response.output_text)
-```
-
-> **Note:** The VectorLedger MCP server must be reachable from the machine making the API call. Grok's servers connect to your MCP server URL directly — if your server is on localhost, it must be exposed via a tunnel (e.g. `ngrok http 3000`) for Grok to reach it. For production use, deploy the MCP server on a public HTTPS endpoint and update `server_url` accordingly.
-
----
-
-### Verifying Any Agent Connection
-
-Regardless of which agent you use, you can confirm the MCP server is reachable and tools are loaded:
+You can confirm the MCP server is reachable and tools are loaded:
 
 ```bash
 # Health check — returns tool count and agent query usage
@@ -3171,25 +2994,20 @@ Expected response:
 }
 ```
 
-Tell the bank: *"VectorLedger now exposes 15 tools over the Model Context Protocol — the same standard used by Claude, Kiro, and Cursor. An AI agent can now query, reason about, and audit this ledger data directly."*
+Tell the bank: *"VectorLedger now exposes 15 tools over the Model Context Protocol. A local AI model running on this machine can now query, reason about, and audit this ledger data directly — no client data is sent to an outside AI provider."*
 
 ---
 
 ### Step 8 — Connect the AI Agent
 
-Add VectorLedger to your AI client (Kiro, Claude Desktop, OpenCode, or Cursor):
+Start an interactive session with a local Ollama model (see [Local AI Agent (Ollama)](#local-ai-agent-ollama)):
 
-```json
-{
-  "mcpServers": {
-    "vledger": {
-      "url": "http://127.0.0.1:3000/sse"
-    }
-  }
-}
+```bash
+ollama pull qwen3.5:9b
+python3 mcp-ollama.py --model qwen3.5:9b
 ```
 
-Once connected, open the AI chat window so the bank can see it.
+Keep the terminal visible so the bank can see each `→ tool:` call as the model queries the ledger.
 
 ---
 

@@ -175,7 +175,7 @@ pub(crate) struct AppState {
 /// will call VectorLedger tools so the model understands financial domain
 /// semantics rather than treating the ledger as a generic database.
 ///
-/// Works with: Kiro, Claude Desktop, LangChain, OpenAI Agents SDK, LlamaIndex.
+/// Used as the system prompt by `mcp-ollama.py`, the local Ollama agent bridge.
 pub const AGENT_SYSTEM_PROMPT: &str = r#"
 You are a financial operations assistant with direct access to VectorLedger —
 a cryptographically verifiable, append-only double-entry financial ledger.
@@ -703,7 +703,7 @@ async fn dispatch(state: AppState, req: JsonRpcRequest) -> Result<Value> {
             //
             // This means:
             //   - Ask 10 questions in 20 minutes = 1 Agent Query (one session)
-            //   - Leave Kiro open overnight, ask again = 2 Agent Queries
+            //   - Leave the agent open overnight, ask again = 2 Agent Queries
             //   - Leave it open all week = one query per 30-minute active period
             let should_count = {
                 let last = state.last_initialize.lock().await;
@@ -894,8 +894,6 @@ impl McpServer {
             .route("/sse", get(handle_sse))
             .route("/message", post(handle_message))
             .route("/health", get(handle_health))
-            // Kiro V3 may POST to the SSE path directly — handle both
-            .route("/sse", post(handle_message))
             .fallback(handle_fallback)
             .with_state(state)
             .layer(

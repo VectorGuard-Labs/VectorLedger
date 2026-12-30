@@ -7,9 +7,9 @@
 //! ## What counts as one Agent Query
 //!
 //! One Agent Query = one `initialize` JSON-RPC request from an MCP client.
-//! Every MCP-capable client (Kiro, Claude Desktop, Cursor, etc.) sends exactly
-//! one `initialize` per conversation. This correctly maps to the customer's
-//! mental model: "I typed one question → that was one query."
+//! The local Ollama agent (`mcp-ollama.py`) sends exactly one `initialize` per
+//! run (single prompt or interactive session). This maps to the customer's
+//! mental model: "I started one conversation → that was one query."
 //!
 //! Multiple internal `tools/call` requests triggered by the agent to answer
 //! that one question do NOT each count — the entire reasoning chain is one

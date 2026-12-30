@@ -140,7 +140,7 @@ Each release added concrete security hardening:
 - v1.6.5: Merkle proof error propagation, HSM AAD end-to-end
 - v1.8.0: Brute-force protection documented and confirmed, CHECK constraints + append-only triggers, alert channels
 - v1.8.5: Python/Go/TypeScript client auth fixes, musl release builds
-- v1.9.0: Multi-row INSERT rejection, OpenCode support
+- v1.9.0: Multi-row INSERT rejection
 - v1.9.5: License automation, secure license delivery, deployment systemd units
 - v2.1.0: Ledger-backed browser investigations — gateway derives rule inputs from the ledger, account policy and reversal state exposed through SQL, missing evidence stops instead of guessing
 

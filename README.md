@@ -87,8 +87,8 @@ VectorLedger makes tampering **cryptographically detectable**:
 ### Developer Experience
 
 - **PostgreSQL wire protocol** compatibility (port 5432) — connect with psql, DBeaver, any PG driver
-- **MCP server** — AI assistants (Claude Desktop, Cursor, Kiro, OpenCode) can query and write to the ledger directly
-- **Natural-language queries** via `vledger sql --ask` (requires `OPENAI_API_KEY`)
+- **MCP server** — local AI models (Ollama: `qwen3.5:9b`, `granite4.2:8b`, `gemma4:e4b`, `gpt-oss:20b`) can query and write to the ledger directly; no client data is sent to frontier-model providers
+- **Natural-language queries** via `vledger sql --ask`, translated by a local Ollama model
 - **Client SDKs** for Go, Python, and TypeScript
 - **15 MCP tools** including 5 financial reasoning tools
 - **Ledger-backed browser investigation UI** — `index.html` is served by `gateway/server.mjs`, a dependency-free Node 18+ read-only gateway. Entry data, hashes, chain linkage, Merkle results, amount, lifecycle/reversal state, and account policy come from the ledger; ledger-derived fields are locked and missing evidence returns STOP
@@ -262,8 +262,8 @@ vledger sql --username admin --server 127.0.0.1:5433
 vledger sql --username admin \
   --query "SELECT BALANCE('CASH')"
 
-# Natural-language query (requires OPENAI_API_KEY, AgenticAI license)
-export OPENAI_API_KEY=sk-...
+# Natural-language query (local Ollama model, AgenticAI license)
+ollama pull qwen3.5:9b
 vledger sql --ask "show me all payments over \$10,000 last week"
 ```
 
@@ -565,7 +565,7 @@ fmt.Println(result.Proof.RootHex)
 
 ## MCP Server
 
-VectorLedger ships a [Model Context Protocol](https://modelcontextprotocol.io) server that lets AI assistants (Claude Desktop, Cursor, Kiro, OpenCode, and any other MCP-capable client) query and write to the ledger directly — no SQL required.
+VectorLedger ships a [Model Context Protocol](https://modelcontextprotocol.io) server that lets local AI models query and write to the ledger directly — no SQL required. Agentic AI runs only on local [Ollama](https://ollama.com) models so sensitive client data never leaves the machine.
 
 Requires **AgenticAI** license feature (Starter, Growth, or Enterprise tier).
 
@@ -583,17 +583,19 @@ vledger-mcp \
   --server 127.0.0.1:5433
 ```
 
-### MCP Client Configuration
+### Local AI Agent (Ollama)
 
-```json
-{
-  "mcpServers": {
-    "vledger": {
-      "url": "http://127.0.0.1:3000/sse"
-    }
-  }
-}
+`mcp-ollama.py` connects a local Ollama model to the MCP server. Only these models are accepted:
+`qwen3.5:9b` (default), `granite4.2:8b`, `gemma4:e4b`, `gpt-oss:20b`. The Ollama URL must be a
+loopback address. Standard library only — nothing to install.
+
+```bash
+ollama pull qwen3.5:9b
+python3 mcp-ollama.py --model qwen3.5:9b "What is the balance of the CASH account?"
+python3 mcp-ollama.py --model gpt-oss:20b    # interactive session
 ```
+
+See [OPERATIONS.md § Local AI Agent (Ollama)](OPERATIONS.md#local-ai-agent-ollama) for all flags.
 
 ### Health Endpoint
 
@@ -640,34 +642,28 @@ The counter file (`mcp_queries.json`) resets automatically on the first day of e
 
 ### Natural-Language Queries (`--ask`)
 
+`--ask` translates the question to SQL with a model on the local Ollama server at
+`http://127.0.0.1:11434/v1`. The endpoint is fixed — it cannot be pointed at a hosted AI provider,
+proxy environment variables are ignored, and redirects are refused. No API key is needed.
+
 ```bash
-export OPENAI_API_KEY=sk-...
+ollama pull qwen3.5:9b
 vledger sql --ask "show me all payments over \$10,000 last week"
-vledger sql --ask "what is the balance of the CASH account"
+vledger sql --ask "what is the balance of the CASH account" --model granite4.2:8b
 vledger sql --ask "compute the Merkle root over entries 100000 to 200000"
 ```
 
-| Environment Variable | Default | Purpose |
+| Flag | Default | Allowed values |
 |---|---|---|
-| `OPENAI_API_KEY` | — | **Required.** Your API key. |
-| `OPENAI_MODEL` | `gpt-4o` | Model to use for translation. |
-| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Override for Ollama, Groq, etc. |
+| `--model` | `qwen3.5:9b` | `qwen3.5:9b`, `granite4.2:8b`, `gemma4:e4b`, `gpt-oss:20b` |
 
-The generated SQL is printed to stderr as `→ SQL: ...` before execution. No ledger data, credentials, or key material is transmitted to the LLM provider.
+The generated SQL is printed to stderr as `→ SQL: ...` before execution. Only the question text and the static schema context are sent to the local model; no ledger data, credentials, or key material are included.
 
 ### `AGENT_SYSTEM_PROMPT`
 
 A public `AGENT_SYSTEM_PROMPT` constant is exported from `vledger-mcp` and returned in the MCP `initialize` response's `instructions` field. It contains financially-aware instructions covering minor-units semantics, double-entry rules, account type normal balances, entry status lifecycle, tool routing guidance, and behavioral rules.
 
-```python
-from vledger_mcp import AGENT_SYSTEM_PROMPT
-
-agent = Agent(
-    name="VectorLedger Agent",
-    instructions=AGENT_SYSTEM_PROMPT,
-    mcp_servers=[vledger],
-)
-```
+`mcp-ollama.py` uses this `instructions` field as the local model's system prompt.
 
 ---
 
@@ -874,7 +870,6 @@ vledger-bench \
 ### v1.9.0
 
 - **SQL — multi-row `INSERT` is now refused:** the SQL parser previously accepted a multi-row `INSERT INTO ... VALUES (...), (...)` but silently stored only the first row while reporting success. Multi-row inserts are now rejected with a clear error. Use one `INSERT` per entry, or `vledger ingest` for bulk loads.
-- **OpenCode support:** added a project-level `opencode.json` so OpenCode connects to the VectorLedger MCP server. Documented setup in OPERATIONS.md alongside Kiro, Claude Code, Codex, Cursor, and Grok.
 
 ### v1.8.5
 
@@ -1008,12 +1003,6 @@ unique_constraint_prevents_duplicate_without_app_layer_check` (bypasses `post_en
 
 ### v1.4.4
 - `resolve_account` MCP tool — mandatory identity gate before any write involving named parties
-
-### v1.4.3
-- JSON-RPC notifications (no `id` field) return HTTP 204 — fixes Kiro V3 stuck on loading
-
-### v1.4.2
-- SSE `endpoint` event sends full absolute URL — fixes Kiro CLI V3
 
 ### v1.4.1
 - `vledger mcp` auto-detects running `vledger start` on port 5433 and switches to network mode

@@ -921,7 +921,7 @@ fn get(id: Uuid) -&gt; Option&lt;ApprovalRecord&gt;</pre>
           <tr><td class="mono">SELECT VERIFY_ENTRY(seq)</td><td>Spot-check one entry's hashes.</td></tr>
           <tr><td class="mono">SELECT BALANCE('CASH')</td><td>Current balance for account code or UUID (minor units).</td></tr>
           <tr><td class="mono">SELECT MERKLE_ROOT(from_seq, to_seq)</td><td>Compute Merkle root over a range of entries (always available).</td></tr>
-          <tr><td class="mono">vledger sql --ask "..."</td><td>Natural-language to SQL via LLM (requires OPENAI_API_KEY).</td></tr>
+          <tr><td class="mono">vledger sql --ask "..."</td><td>Natural-language to SQL via a local Ollama model (default qwen3.5:9b).</td></tr>
         </tbody>
       </table>
       <h3 style="margin-top:16px;margin-bottom:8px;">Client Libraries</h3>
@@ -933,7 +933,7 @@ fn get(id: Uuid) -&gt; Option&lt;ApprovalRecord&gt;</pre>
           <tr><td>Go</td><td>Connect(), Query(), Execute(), Close()</td></tr>
         </tbody>
       </table>
-      <p style="font-size:0.78rem;color:var(--text-muted);margin-top:8px;">TLS 1.3 mandatory. Loopback connections (127.0.0.1, ::1, localhost) accept self-signed certs with a warning. Non-loopback requires tls_ca_cert. pgwire (port 5432) enables psql, DBeaver, any PostgreSQL driver. MCP server (port 3000) provides 15 tools for AI assistants (Claude Desktop, Cursor, Kiro).</p>
+      <p style="font-size:0.78rem;color:var(--text-muted);margin-top:8px;">TLS 1.3 mandatory. Loopback connections (127.0.0.1, ::1, localhost) accept self-signed certs with a warning. Non-loopback requires tls_ca_cert. pgwire (port 5432) enables psql, DBeaver, any PostgreSQL driver. MCP server (port 3000) provides 15 tools for local AI models via Ollama (mcp-ollama.py: granite4.2:8b, qwen3.5:9b, gemma4:e4b, gpt-oss:20b).</p>
     </div>
   </div>
 </div>

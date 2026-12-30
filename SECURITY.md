@@ -600,7 +600,7 @@ A privileged attacker **cannot** silently modify historical data without leaving
 
 - All 15 MCP tools execute through the same `parse → plan → privilege-check → execute` pipeline as direct SQL. No tool bypasses RBAC.
 - `AGENT_SYSTEM_PROMPT` is a static string constant with no secrets. It is safe to return in the `initialize` response.
-- `--ask` sends only the user's question text and the static schema context to the configured LLM endpoint. No ledger data, credentials, or key material is transmitted to the LLM provider.
+- `--ask` sends only the user's question text and the static schema context, and only to the local Ollama server at `http://127.0.0.1:11434/v1`. The endpoint is hard-coded, the HTTP client ignores proxy environment variables and refuses redirects, and only `qwen3.5:9b`, `granite4.2:8b`, `gemma4:e4b`, and `gpt-oss:20b` are accepted. No ledger data, credentials, or key material is included.
 - The Agent Query counter (`mcp_queries.json`) is a commercial metering mechanism, not a security control. A user with write access to the data directory could reset it.
 
 ---
