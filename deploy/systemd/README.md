@@ -81,6 +81,10 @@ sudo -u vledger vledger --data-dir /opt/vledger/data license
 journalctl -u vledger -u vledger-mcp -u vledger-license-sync -f
 ```
 
+Install licenses with `license install` or the sync service, not by copying
+`license.json` into the data directory: installing also creates the signed
+Agent Query counter, and without it agentic AI stays blocked on Growth.
+
 The hourly timer is only for delivery. The running processes watch
 `<data_dir>/license.json` themselves, so renewals do not restart listeners.
 Downgrades stop the pgwire and MCP listeners while the core ledger stays up.

@@ -613,24 +613,22 @@ A privileged attacker **cannot** silently modify historical data without leaving
 
 Every release is:
 
-1. Built from a tagged commit on the `main` branch via GitHub Actions
-2. Signed with cosign (keyless, GitHub Actions OIDC identity)
-3. Accompanied by a `SHA256SUMS` file
-4. Accompanied by a CycloneDX SBOM
+1. Built from a tagged commit on the `main` branch
+2. Accompanied by a SHA-256 checksums file (`vledger-<version>-checksums.txt`) covering every archive and the SBOM
+3. Accompanied by a CycloneDX SBOM (`vledger-<version>-sbom.cdx.json`)
+
+v2.3.0 was built and uploaded by the maintainer, not by the GitHub Actions release workflow, and is **not** cosign-signed. The workflow in `.github/workflows/release.yml` adds keyless cosign signatures (`.sig` / `.sig.pem`) for the checksums file and SBOM; it is currently disabled. A release has signatures only if those files are listed on its release page.
 
 **Verify a release:**
 ```bash
-# Verify checksum
-sha256sum -c vledger-v2.3.0-checksums.txt
+# Linux — checks the archives you downloaded; the others are skipped
+sha256sum -c --ignore-missing vledger-v2.3.0-checksums.txt
 
-# Verify cosign signature
-cosign verify-blob \
-  --certificate vledger-v2.3.0-checksums.txt.sig.pem \
-  --signature   vledger-v2.3.0-checksums.txt.sig \
-  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v2.3.0" \
-  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  vledger-v2.3.0-checksums.txt
+# macOS
+shasum -a 256 -c --ignore-missing vledger-v2.3.0-checksums.txt
 ```
+
+Each line must end in `OK`. Download the checksums file from the release page over HTTPS. Inspect the SBOM with a scanner such as Grype or OSV-Scanner before deployment.
 
 ---
 

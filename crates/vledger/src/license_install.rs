@@ -93,19 +93,36 @@ pub fn print_installed(license: &LicenseStore, data_dir: &Path) {
     if license.tier == LicenseTier::Free {
         println!("  Note       : Free tier — paid listeners remain disabled.");
     }
-    if license.has_feature(&Feature::AgenticAi) {
-        let limit = vledger_mcp::monthly_limit_for_tier(&license.tier);
-        let counter = vledger_mcp::AgentQueryCounter::open(data_dir, license, limit);
-        match (counter.count(), counter.remaining()) {
-            (Some(used), Some(left)) => {
-                println!("  Agent Qs   : {used} used this month, {left} remaining");
-            }
-            (Some(used), None) => println!("  Agent Qs   : {used} used this month (unlimited)"),
-            (None, _) => println!("  Agent Qs   : counter could not be verified"),
-        }
-    }
+    print_agent_query_status(license, data_dir);
     println!("  Activation : automatic (license watcher)");
     println!("──────────────────────────────────────────────────");
+}
+
+/// Print this month's Agent Query usage when the license includes AgenticAI.
+///
+/// A metered license whose counter is missing or fails verification gets a
+/// warning naming the fix: Agent Queries stay blocked until
+/// `vledger license install` writes a signed counter, which is what happens
+/// when `license.json` is copied into place by hand.
+pub fn print_agent_query_status(license: &LicenseStore, data_dir: &Path) {
+    if !license.has_feature(&Feature::AgenticAi) {
+        return;
+    }
+    let limit = vledger_mcp::monthly_limit_for_tier(&license.tier);
+    let counter = vledger_mcp::AgentQueryCounter::open(data_dir, license, limit);
+    match (counter.count(), counter.remaining()) {
+        (Some(used), Some(left)) => {
+            println!("  Agent Qs   : {used} used this month, {left} remaining");
+        }
+        (Some(used), None) => println!("  Agent Qs   : {used} used this month (unlimited)"),
+        (None, _) => {
+            println!("  Agent Qs   : ⚠  BLOCKED — signed Agent Query counter missing or invalid");
+            println!(
+                "               Run: vledger license install <license.json> --data-dir {}",
+                data_dir.display()
+            );
+        }
+    }
 }
 
 /// Resolve a source path relative to the caller's current directory.

@@ -3011,10 +3011,13 @@ fn cmd_license(data_dir: &PathBuf) -> Result<()> {
 
     if !license.is_signed {
         println!(
-            "  Place a signed license.json in your data directory to unlock\n  \
-             paid features. Contact pavon@vectorguardlabs.com or visit\n  \
-             https://vledger.vectorguardlabs.com"
+            "  Install a signed license with `vledger license install <license.json>`\n  \
+             to unlock paid features. Do not copy license.json into the data\n  \
+             directory by hand: install also creates the signed Agent Query counter.\n  \
+             Contact pavon@vectorguardlabs.com or visit https://vledger.vectorguardlabs.com"
         );
+    } else {
+        license_install::print_agent_query_status(&license, data_dir);
     }
 
     Ok(())

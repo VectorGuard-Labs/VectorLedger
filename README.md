@@ -196,17 +196,14 @@ Pre-built binaries for v2.3.0 are available on the [GitHub Releases page](https:
 Each release is accompanied by a checksums file and a CycloneDX SBOM. Verify before installing:
 
 ```bash
-# Verify SHA-256 checksum
-sha256sum -c vledger-v2.3.0-checksums.txt
+# Linux — checks the archives you downloaded; the others are skipped
+sha256sum -c --ignore-missing vledger-v2.3.0-checksums.txt
 
-# Verify cosign signature (keyless OIDC)
-cosign verify-blob \
-  --certificate vledger-v2.3.0-checksums.txt.sig.pem \
-  --signature   vledger-v2.3.0-checksums.txt.sig \
-  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v2.3.0" \
-  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  vledger-v2.3.0-checksums.txt
+# macOS
+shasum -a 256 -c --ignore-missing vledger-v2.3.0-checksums.txt
 ```
+
+Each line must end in `OK`. Download the checksums file from the release page over HTTPS. v2.3.0 is published with SHA-256 checksums and a CycloneDX SBOM; it has no cosign signatures, so there are no `.sig` files to verify.
 
 ### Option 3 — Build from source
 
@@ -868,7 +865,9 @@ Contact `pavon@vectorguardlabs.com` to purchase or renew a license.
 
 **If a license lapses or is cancelled,** running processes fall back to the Free tier within five seconds. Your data is never locked: the ledger stays readable and writable, and `vledger export`, `backup`, `restore`, `verify`, and `audit-package` keep working. Pgwire and MCP listeners stop automatically. Replication is initialized at startup and stops or starts on the next service restart. Compliance reports and HSM setup are gated when invoked, and audit-log export falls back to 30 days. To leave VectorLedger entirely, see [DECOMMISSION.md](./DECOMMISSION.md).
 
-For unattended upgrades, install a signed license (activating listeners without a restart) or pull it from the billing server:
+> **Install licenses with the CLI, never by copying the file.** `vledger license install` (or `vledger license sync`) verifies the signature and expiry, installs `license.json` atomically, and creates the signed Agent Query counter (`mcp_queries.json`). On Growth, a `license.json` copied into the data directory by hand leaves agentic AI blocked until `vledger license install` runs. Check the result with `vledger license`: a missing counter shows `Agent Qs : ⚠ BLOCKED`.
+
+Install a signed license (activating listeners without a restart) or pull it from the billing server:
 ```bash
 vledger license install /path/to/license.json --data-dir ./vledger-data
 vledger license sync --data-dir ./vledger-data

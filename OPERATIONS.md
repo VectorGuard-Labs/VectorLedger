@@ -127,15 +127,14 @@ Download from the [GitHub Releases page](https://github.com/VectorGuard-Labs/Vec
 
 **Verify before deploying:**
 ```bash
-sha256sum -c vledger-v2.3.0-checksums.txt
+# Linux — checks the archives you downloaded; the others are skipped
+sha256sum -c --ignore-missing vledger-v2.3.0-checksums.txt
 
-cosign verify-blob \
-  --certificate vledger-v2.3.0-checksums.txt.sig.pem \
-  --signature   vledger-v2.3.0-checksums.txt.sig \
-  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v2.3.0" \
-  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  vledger-v2.3.0-checksums.txt
+# macOS
+shasum -a 256 -c --ignore-missing vledger-v2.3.0-checksums.txt
 ```
+
+Each line must end in `OK`. Download the checksums file from the release page over HTTPS. v2.3.0 is published with SHA-256 checksums and a CycloneDX SBOM; it has no cosign signatures, so there are no `.sig` files to verify.
 
 ### Build from Source
 
@@ -409,6 +408,8 @@ Place in the data directory to activate replication.
   "signature": "<hex Ed25519 signature>"
 }
 ```
+
+> **Install licenses with the CLI, never by copying the file.** `vledger license install` (or `vledger license sync`) verifies the signature and expiry, installs `license.json` atomically, and creates the signed Agent Query counter (`mcp_queries.json`). On Growth, a `license.json` copied into the data directory by hand leaves agentic AI blocked until `vledger license install` runs. Check the result with `vledger license`: a missing counter shows `Agent Qs : ⚠ BLOCKED`.
 
 Running `vledger start` and `vledger mcp` processes re-read and re-verify this
 file every five seconds. Pgwire and MCP entitlement changes take effect without
@@ -2204,8 +2205,8 @@ Run through this entire checklist before going to production:
 - [ ] Port 8088 (browser gateway) bound to 127.0.0.1, or behind GATEWAY_TLS_CERT/KEY and restricted to analyst networks
 
 **License:**
-- [ ] Install a valid `license.json`
-- [ ] `vledger license` shows no warnings
+- [ ] Install the license with `vledger license install <license.json>` (or `vledger license sync`), not by copying the file
+- [ ] `vledger license` shows no warnings, and on Growth or above shows an `Agent Qs` line with queries remaining (not `BLOCKED`)
 - [ ] License expiry is more than 30 days out
 
 **Testing:**
