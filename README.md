@@ -4,7 +4,7 @@
 
 VectorLedger is a purpose-built, append-only financial ledger written entirely in Rust. Every journal entry is linked by a tamper-evident BLAKE3 hash chain, every page of data is encrypted at rest with AES-256-GCM, and every query result can carry a cryptographic Merkle proof proving the returned data has not been modified since it was written. Historical tampering is **cryptographically detectable** — any modification to a past record invalidates every hash in the chain from that point forward.
 
-Built by [VectorGuard Labs](https://vectorguardlabs.com) · **Version 2.1.0** · License: BUSL-1.1
+Built by [VectorGuard Labs](https://vectorguardlabs.com) · **Version 2.2.5** · License: BUSL-1.1
 
 ---
 
@@ -180,16 +180,16 @@ irm https://raw.githubusercontent.com/VectorGuard-Labs/VectorLedger/main/install
 
 ### Option 2 — Download a release binary
 
-Pre-built binaries for v2.1.0 are available on the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v2.1.0):
+Pre-built binaries for v2.2.5 are available on the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v2.2.5):
 
 | Platform | Filename | wget |
 |---|---|---|
-| Linux x86_64 (glibc) | `vledger-v2.1.0-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-linux-x86_64.tar.gz` |
-| Linux x86_64 **musl** (fully static) | `vledger-v2.1.0-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-linux-x86_64-musl.tar.gz` |
-| Linux ARM64 (glibc) | `vledger-v2.1.0-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-linux-aarch64.tar.gz` |
-| Linux ARM64 **musl** (fully static) | `vledger-v2.1.0-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-linux-aarch64-musl.tar.gz` |
-| macOS x86_64 | `vledger-v2.1.0-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-macos-x86_64.tar.gz` |
-| macOS ARM64 (Apple Silicon) | `vledger-v2.1.0-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-macos-aarch64.tar.gz` |
+| Linux x86_64 (glibc) | `vledger-v2.2.5-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.2.5/vledger-v2.2.5-linux-x86_64.tar.gz` |
+| Linux x86_64 **musl** (fully static) | `vledger-v2.2.5-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.2.5/vledger-v2.2.5-linux-x86_64-musl.tar.gz` |
+| Linux ARM64 (glibc) | `vledger-v2.2.5-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.2.5/vledger-v2.2.5-linux-aarch64.tar.gz` |
+| Linux ARM64 **musl** (fully static) | `vledger-v2.2.5-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.2.5/vledger-v2.2.5-linux-aarch64-musl.tar.gz` |
+| macOS x86_64 | `vledger-v2.2.5-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.2.5/vledger-v2.2.5-macos-x86_64.tar.gz` |
+| macOS ARM64 (Apple Silicon) | `vledger-v2.2.5-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.2.5/vledger-v2.2.5-macos-aarch64.tar.gz` |
 
 > **musl builds** (`*-musl`) are fully statically linked — no glibc dependency. Use them for Alpine Linux, distroless containers, or any system with an older or non-standard libc.
 
@@ -197,15 +197,15 @@ Each release is accompanied by a checksums file and a CycloneDX SBOM. Verify bef
 
 ```bash
 # Verify SHA-256 checksum
-sha256sum -c vledger-v2.1.0-checksums.txt
+sha256sum -c vledger-v2.2.5-checksums.txt
 
 # Verify cosign signature (keyless OIDC)
 cosign verify-blob \
-  --certificate vledger-v2.1.0-checksums.txt.sig.pem \
-  --signature   vledger-v2.1.0-checksums.txt.sig \
-  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v2.1.0" \
+  --certificate vledger-v2.2.5-checksums.txt.sig.pem \
+  --signature   vledger-v2.2.5-checksums.txt.sig \
+  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v2.2.5" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  vledger-v2.1.0-checksums.txt
+  vledger-v2.2.5-checksums.txt
 ```
 
 ### Option 3 — Build from source
@@ -601,7 +601,7 @@ See [OPERATIONS.md § Local AI Agent (Ollama)](OPERATIONS.md#local-ai-agent-olla
 
 ```bash
 curl http://127.0.0.1:3000/health
-# {"ok":true,"service":"vledger-mcp","version":"2.1.0","tools":15,
+# {"ok":true,"service":"vledger-mcp","version":"2.2.5","tools":15,
 #  "agent_queries_used":3,"agent_queries_limit":100,"agent_queries_remaining":97}
 ```
 
@@ -854,6 +854,11 @@ vledger-bench \
 ---
 
 ## Changelog
+
+### v2.2.5
+
+- **Agentic AI is local-only:** `vledger sql --ask` now translates questions with a model on the local Ollama server at `http://127.0.0.1:11434/v1`. The endpoint is fixed, proxy environment variables are ignored, and redirects are refused, so questions and schema context stay on the machine. `OPENAI_API_KEY`, `OPENAI_MODEL`, and `OPENAI_BASE_URL` are no longer read. A new `--model` flag accepts only `qwen3.5:9b` (default), `granite4.2:8b`, `gemma4:e4b`, or `gpt-oss:20b`.
+- **MCP bridge:** added `mcp-ollama.py`, a standard-library bridge that connects an approved local Ollama model to the MCP server. Removed `mcp-grok.py` and `opencode.json`, and the `POST /sse` route on the MCP server.
 
 ### v2.1.0
 

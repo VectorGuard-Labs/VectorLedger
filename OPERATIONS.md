@@ -1,6 +1,6 @@
 # VectorLedger — Production Operations Runbook
 
-**Version:** 2.1.0  
+**Version:** 2.2.5  
 **Audience:** System administrators and on-call engineers responsible for deployed VectorLedger instances.
 
 This is the operator bible for VectorLedger. Read it end-to-end before going to production.
@@ -112,29 +112,29 @@ irm https://raw.githubusercontent.com/VectorGuard-Labs/VectorLedger/main/install
 
 ### Install from Release Binary
 
-Download from the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v2.1.0):
+Download from the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v2.2.5):
 
 | Platform | Filename | wget |
 |---|---|---|
-| Linux x86_64 (glibc) | `vledger-v2.1.0-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-linux-x86_64.tar.gz` |
-| Linux x86_64 **musl** (fully static) | `vledger-v2.1.0-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-linux-x86_64-musl.tar.gz` |
-| Linux ARM64 (glibc) | `vledger-v2.1.0-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-linux-aarch64.tar.gz` |
-| Linux ARM64 **musl** (fully static) | `vledger-v2.1.0-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-linux-aarch64-musl.tar.gz` |
-| macOS x86_64 | `vledger-v2.1.0-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-macos-x86_64.tar.gz` |
-| macOS ARM64 (Apple Silicon) | `vledger-v2.1.0-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.1.0/vledger-v2.1.0-macos-aarch64.tar.gz` |
+| Linux x86_64 (glibc) | `vledger-v2.2.5-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.2.5/vledger-v2.2.5-linux-x86_64.tar.gz` |
+| Linux x86_64 **musl** (fully static) | `vledger-v2.2.5-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.2.5/vledger-v2.2.5-linux-x86_64-musl.tar.gz` |
+| Linux ARM64 (glibc) | `vledger-v2.2.5-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.2.5/vledger-v2.2.5-linux-aarch64.tar.gz` |
+| Linux ARM64 **musl** (fully static) | `vledger-v2.2.5-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.2.5/vledger-v2.2.5-linux-aarch64-musl.tar.gz` |
+| macOS x86_64 | `vledger-v2.2.5-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.2.5/vledger-v2.2.5-macos-x86_64.tar.gz` |
+| macOS ARM64 (Apple Silicon) | `vledger-v2.2.5-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.2.5/vledger-v2.2.5-macos-aarch64.tar.gz` |
 
 > **musl builds:** The `*-musl` binaries are fully statically linked — they have no dependency on glibc and run on any Linux distribution, including Alpine, distroless containers, and systems with older glibc versions. Use them for containerised deployments.
 
 **Verify before deploying:**
 ```bash
-sha256sum -c vledger-v2.1.0-checksums.txt
+sha256sum -c vledger-v2.2.5-checksums.txt
 
 cosign verify-blob \
-  --certificate vledger-v2.1.0-checksums.txt.sig.pem \
-  --signature   vledger-v2.1.0-checksums.txt.sig \
-  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v2.1.0" \
+  --certificate vledger-v2.2.5-checksums.txt.sig.pem \
+  --signature   vledger-v2.2.5-checksums.txt.sig \
+  --certificate-identity "https://github.com/VectorGuard-Labs/VectorLedger/.github/workflows/release.yml@refs/tags/v2.2.5" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  vledger-v2.1.0-checksums.txt
+  vledger-v2.2.5-checksums.txt
 ```
 
 ### Build from Source
@@ -1256,7 +1256,7 @@ The value is cached from a background TLS reachability probe that never authenti
 
 ```bash
 curl http://127.0.0.1:3000/health
-# {"ok":true,"service":"vledger-mcp","version":"2.1.0","tools":15,...}
+# {"ok":true,"service":"vledger-mcp","version":"2.2.5","tools":15,...}
 ```
 
 ### Prometheus Metrics
@@ -1739,7 +1739,7 @@ You can confirm the MCP server is reachable and tools are loaded:
 ```bash
 # Health check — returns tool count and agent query usage
 curl http://127.0.0.1:3000/health
-# {"ok":true,"service":"vledger-mcp","version":"2.1.0","tools":15,
+# {"ok":true,"service":"vledger-mcp","version":"2.2.5","tools":15,
 #  "agent_queries_used":0,"agent_queries_limit":100,"agent_queries_remaining":100}
 ```
 
@@ -2989,7 +2989,7 @@ Expected response:
 {
   "ok": true,
   "service": "vledger-mcp",
-  "version": "2.1.0",
+  "version": "2.2.5",
   "tools": 15
 }
 ```
