@@ -170,7 +170,7 @@
 <!-- CONNECTION / SOURCE-OF-TRUTH BANNER -->
 <div class="demo-banner" id="demo-banner" role="note">
   <strong>LEDGER SOURCE OF TRUTH.</strong> When served by <span class="mono">gateway/server.mjs</span>, this page fetches the entry, its journal lines and account policy from a running VectorLedger server and applies the 11 rules to those ledger facts. Hash, chain-link, Merkle, timestamp order, amount, reversal and four-eyes answers are locked to the ledger response; missing evidence stops the investigation rather than guessing.
-  Offline examples and self-tests remain available as a rule lab and are <strong>not</strong> ledger evidence. The $50,000 R5 threshold is gateway policy (set <span class="mono">R5_THRESHOLD_AMOUNT</span>), the counterparty allow-list is gateway policy, and the draft narrative is a template.
+  Offline examples and self-tests remain available as a rule lab and are <strong>not</strong> ledger evidence. The $50,000 R5 threshold is gateway policy (set <span class="mono">R5_THRESHOLD_AMOUNT</span>), the counterparty allow-list is gateway policy, and the draft narrative is a template. The correction method for live reversals is not read from the ledger: the gateway sets it to <span class="mono">new_entry</span> because the ledger is append-only, so R4 (silent edit) cannot fire on a live entry.
 </div>
 
 <!-- TOP BAR -->
@@ -227,12 +227,12 @@
       <div class="decision-step step-rules">
         <span class="badge badge-rules">Your rules</span>
         <h3>Deterministic: rules check &amp; decide</h3>
-        <p>11 business rules (R1–R11) check BLAKE3 hash integrity, prior-hash chain linkage, Merkle proof validity, amount threshold ($50,000.00 = 5,000,000 minor units), counterparty approval, reversal method, and timestamp sequence. Same input, same answer, every time.</p>
+        <p>11 business rules (R1–R11) check BLAKE3 hash integrity, prior-hash chain linkage, Merkle proof validity, amount threshold ($50,000.00 = 5,000,000 minor units), counterparty approval, reversal method, timestamp sequence, and the account's four-eyes policy. Same input, same answer, every time.</p>
       </div>
       <div class="decision-step step-human">
         <span class="badge badge-human">A person</span>
         <h3>Accountable: manager approves</h3>
-        <p>Compliance manager reviews every result before it reaches an auditor or regulator. Four-eyes approval required for entries over $50,000 or with integrity flags. No output leaves without sign-off.</p>
+        <p>Compliance manager reviews every result before it reaches an auditor or regulator. Entries over $50,000 need a second sign-off (R5), integrity flags go to legal (R2–R4, R7), and accounts with <span class="mono">require_four_eyes=true</span> route to the four-eyes queue (R9). No output leaves without sign-off.</p>
       </div>
     </div>
 
@@ -242,7 +242,7 @@
       <strong>Crypto:</strong> BLAKE3 hash chain · AES-256-GCM at rest · Ed25519 commit signing · Merkle proofs. &nbsp;|&nbsp;
       <strong>Compliance:</strong> SOC 2 Type II (8 controls) · PCI-DSS v4 (9 controls). &nbsp;|&nbsp;
       <strong>Four-eyes:</strong> dual-control approval queue for high-value entries. &nbsp;|&nbsp;
-      <strong>rules.py:</strong> 11 rules · 15 tests · traced. Decides every case. &nbsp;|&nbsp;
+      <strong>Rules:</strong> 11 rules · 17 tests · traced. The JavaScript engine in this page decides every case; rules.py is a Python port of it, shown for review. &nbsp;|&nbsp;
       <strong>Data:</strong> Ledger-backed investigations via the gateway · offline rule lab for scenarios and self-tests.
     </p>
     <div style="margin-top:12px;">
@@ -255,13 +255,13 @@
     <h2>VectorLedger Architecture</h2>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
       <div>
-        <h3 style="color:var(--text-muted);font-size:0.82rem;margin-bottom:8px;">CRATE RESPONSIBILITIES</h3>
+        <h3 style="color:var(--text-muted);font-size:0.82rem;margin-bottom:8px;">KEY CRATES (10 OF 23 WORKSPACE MEMBERS)</h3>
         <table>
           <thead><tr><th>Crate</th><th>Responsibility</th></tr></thead>
           <tbody>
             <tr><td class="mono">vledger</td><td>Main binary, 31 CLI subcommands</td></tr>
             <tr><td class="mono">vledger-crypto</td><td>BLAKE3, AES-256-GCM, Ed25519, Argon2id, Merkle</td></tr>
-            <tr><td class="mono">vledger-audit</td><td>WORM log, 14 event types, BLAKE3 chain</td></tr>
+            <tr><td class="mono">vledger-audit</td><td>WORM log, 15 event types, BLAKE3 chain</td></tr>
             <tr><td class="mono">vledger-compliance</td><td>SOC 2 (8) + PCI-DSS (9) evidence reports</td></tr>
             <tr><td class="mono">vledger-foureyes</td><td>Approval queue for agent-prepared and four-eyes entries</td></tr>
             <tr><td class="mono">vledger-ledger</td><td>Core engine, 16 financial invariants</td></tr>
@@ -355,7 +355,9 @@
         <a onclick="loadScenario('T12')">T12 — Threshold boundary $50K</a> ·
         <a onclick="loadScenario('M1')">M1 — Decimal amount</a> ·
         <a onclick="loadScenario('M2')">M2 — Sci notation</a> ·
-        <a onclick="loadScenario('M3')">M3 — Negative amount</a>
+        <a onclick="loadScenario('M3')">M3 — Negative amount</a> ·
+        <a onclick="loadScenario('M4')">M4 — Reversal not answered</a> ·
+        <a onclick="loadScenario('M5')">M5 — Reversal without method</a>
       </div>
 
       <div class="form-grid">
@@ -600,7 +602,7 @@ impl MerkleProof {
           <tr><td>3 — Full export (--include-entries)</td><td>All entries embedded with per-entry proofs</td><td>Small ledgers (&lt;10K entries) or period exports.</td></tr>
         </tbody>
       </table>
-      <p style="font-size:0.78rem;color:var(--text-muted);margin-top:8px;"><strong>Signed payload canonical format:</strong> root ‖ chain_tip ‖ entry_count_le8 ‖ tenant_len_le4 ‖ tenant_bytes ‖ desc_len_le4 ‖ desc_bytes ‖ period_start ‖ period_end ‖ first_seq_le8 ‖ last_seq_le8</p>
+      <p style="font-size:0.78rem;color:var(--text-muted);margin-top:8px;"><strong>Signed payload canonical format:</strong> root ‖ chain_tip ‖ entry_count_le8 ‖ tenant_len_le4 ‖ tenant_bytes ‖ desc_len_le4 ‖ desc_bytes ‖ period_start_len_le4 ‖ period_start_bytes ‖ period_end_len_le4 ‖ period_end_bytes ‖ first_seq_le8 ‖ last_seq_le8</p>
     </div>
 
     <!-- Encrypt Tab -->
@@ -647,18 +649,27 @@ impl MerkleProof {
     <!-- Sign Tab -->
     <div id="ctab-sign" class="tab-pane">
       <h2>Ed25519 Commit Signing</h2>
-      <p style="font-size:0.85rem;margin-bottom:12px;">Every WAL commit record and audit package is signed with Ed25519. External auditors can verify the transaction log without trusting the server.</p>
-      <pre>pub struct SignedCommit {
+      <p style="font-size:0.85rem;margin-bottom:12px;">When a database signing key is configured, every WAL commit record is signed with Ed25519 and the signature is checked during WAL recovery before the transaction is replayed. Audit packages are signed over their canonical payload. With signing disabled (dev / legacy recovery) the WAL signature fields are empty.</p>
+      <pre>// WAL commit record payload (vledger-wal/src/record.rs)
+pub struct CommitPayload {
+    pub record_count: u32,
+    pub tx_hash: [u8; 32],       // BLAKE3 over all Data payload hashes
+    pub signature: Vec&lt;u8&gt;,      // Ed25519 over tx_hash ‖ record_count_le4; 64 bytes, or empty
+    pub signer_pubkey: Vec&lt;u8&gt;,  // 32 bytes, or empty when signing is disabled
+}
+
+// Generic signed record (vledger-crypto/src/sign.rs)
+pub struct SignedCommit {
     pub data: Vec&lt;u8&gt;,
     pub signature: [u8; 64],   // Ed25519 signature
     pub public_key: [u8; 32],  // Ed25519 public key
 }
 
-// Security note: verify() (self-consistency check) was REMOVED in v1.0.26
-// because it was vulnerable to key substitution attack.
+// Security note: SignedCommit::verify() (self-consistency check) was deprecated
+// in v1.0.26 and removed in v1.0.30 because it was open to key substitution.
 // Use verify_against(&amp;trusted_key) ONLY, with a trust anchor from keys/ or HSM.
-impl DbVerifyingKey {
-    pub fn verify_against(&amp;self, signed: &amp;SignedCommit) -&gt; Result&lt;(), CryptoError&gt;
+impl SignedCommit {
+    pub fn verify_against(&amp;self, trusted_key: &amp;DbVerifyingKey) -&gt; Result&lt;(), CryptoError&gt;
 }
 
 // Key rotation: non-destructive — HSM archives old version
@@ -687,7 +698,7 @@ impl DbVerifyingKey {
         <div class="hash-line" style="margin-top:4px;"><strong>chain_hash</strong> = BLAKE3(seq_le8 ‖ <span class="hash-val">prev_chain_hash_hex_bytes</span> ‖ <span class="hash-val">content_hash_hex_bytes</span>)</div>
         <div class="hash-line" style="margin-top:4px;"><em>Note: audit chain hashes are computed over the hex-encoded bytes (ASCII), unlike the ledger which uses raw bytes.</em></div>
       </div>
-      <h3 style="margin-top:12px;margin-bottom:8px;">14 Audit Event Types (AuditEventKind)</h3>
+      <h3 style="margin-top:12px;margin-bottom:8px;">15 Audit Event Types (AuditEventKind)</h3>
       <table>
         <thead><tr><th>Event</th><th>Key Fields</th><th>Trigger</th></tr></thead>
         <tbody>
@@ -698,10 +709,10 @@ impl DbVerifyingKey {
           <tr><td class="mono">key_rotated</td><td>key_id, caller_id</td><td>HSM key rotation completed for one key slot</td></tr>
           <tr><td class="mono">replication_event</td><td>lsn, direction ("shipped"/"received"), peer</td><td>WAL record shipped to or received from replica</td></tr>
           <tr><td class="mono">auth_event</td><td>caller_id, success, peer_addr</td><td>Login attempt (success or failure)</td></tr>
-          <tr><td class="mono">approval_requested</td><td>approval_id, request_kind, requested_by, agent_session, agent_client, entry_count, amount_sum, currency, domain, required_approvals, risk, idempotency_key</td><td>Entries queued for human approval</td></tr>
+          <tr><td class="mono">approval_requested</td><td>approval_id, request_kind, requested_by, agent_session, agent_client, entry_count, amount_sum, currency, domain, required_approvals, risk, idempotency_key, corrects_entry_id, reason</td><td>Entries queued for human approval</td></tr>
           <tr><td class="mono">approval_granted</td><td>approval_id, approver, approvals, required_approvals</td><td>An approver signed off</td></tr>
           <tr><td class="mono">approval_rejected</td><td>approval_id, rejected_by, reason</td><td>Request rejected; nothing posted</td></tr>
-          <tr><td class="mono">approved_entry_posted</td><td>approval_id, entry_id, entry_sequence, requested_by, approved_by, agent_session</td><td>Approved entry committed</td></tr>
+          <tr><td class="mono">approved_entry_posted</td><td>approval_id, entry_id, entry_sequence, requested_by, approved_by: Vec&lt;String&gt;, agent_session, entry_chain_hash, corrects_entry_id</td><td>Approved entry committed</td></tr>
           <tr><td class="mono">backup_created</td><td>path, size_bytes, caller_id</td><td>Backup snapshot created</td></tr>
           <tr><td class="mono">ledger_exported</td><td>path, entry_count, chain_tip_hex, caller_id</td><td>Ledger exported with <span class="mono">vledger export</span></td></tr>
           <tr><td class="mono">key_rotation_started</td><td>key_ids: Vec&lt;String&gt;, caller_id</td><td>Key rotation process initiated</td></tr>
@@ -712,7 +723,7 @@ impl DbVerifyingKey {
       <pre>pub struct AuditEvent {
     pub sequence: u64,         // monotonic, 1-based
     pub ts: DateTime&lt;Utc&gt;,
-    pub event: AuditEventKind, // one of 14 variants above
+    pub event: AuditEventKind, // one of 15 variants above
     pub content_hash: String,  // hex BLAKE3 of canonical_bytes()
     pub chain_hash: String,    // hex BLAKE3(seq_le ‖ prev_hash_hex ‖ content_hash_hex)
     pub prev_hash: String,     // chain hash of previous event
@@ -724,22 +735,24 @@ impl DbVerifyingKey {
     <!-- Four-Eyes Tab -->
     <div id="ctab-foureyes" class="tab-pane">
       <h2>Four-Eyes Dual-Control Approval</h2>
-      <p style="font-size:0.85rem;margin-bottom:12px;">When an account has <span class="mono">require_four_eyes = true</span>, entries must be approved by a second, <em>different</em> principal before posting to the ledger. The queue is stored in JSONL files at <span class="mono">vledger-data/foureyes/</span> (all 0o600 permissions).</p>
+      <p style="font-size:0.85rem;margin-bottom:12px;">When an entry touches an account with <span class="mono">require_four_eyes = true</span>, or an AI agent prepares it (MCP <span class="mono">prepare_entry</span> / <span class="mono">request_correction</span>), it is queued instead of posted. It posts only after <span class="mono">required_approvals</span> distinct principals, none of them the requester, have signed off. The queue is stored in JSONL files at <span class="mono">&lt;data_dir&gt;/foureyes/</span> (all 0o600 permissions).</p>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
         <div>
           <h3 style="margin-bottom:8px;">Lifecycle</h3>
           <table>
             <thead><tr><th>Status</th><th>Description</th></tr></thead>
             <tbody>
-              <tr><td><span class="badge badge-review">Pending</span></td><td>Waiting for second approver. Stored in pending.jsonl</td></tr>
-              <tr><td><span class="badge badge-approve">Approved</span></td><td>Entry posted to ledger. Moved to approved.jsonl</td></tr>
+              <tr><td><span class="badge badge-review">Pending</span></td><td>Waiting for one or more approvers (<span class="mono">required_approvals</span>). Stored in pending.jsonl</td></tr>
+              <tr><td><span class="badge badge-approve">Approved</span></td><td>Last required sign-off received; every entry posted. Moved to approved.jsonl</td></tr>
               <tr><td><span class="badge badge-escalate">Rejected</span></td><td>Entry NOT posted. Moved to rejected.jsonl</td></tr>
             </tbody>
           </table>
           <h3 style="margin-top:16px;margin-bottom:8px;">Key Constraints</h3>
           <ul style="font-size:0.82rem;padding-left:16px;line-height:1.8;">
-            <li><strong>Self-approval prevented:</strong> ApprovalError::SelfApproval if the approver is the requester; each approver signs once</li>
-            <li><strong>Idempotency guard:</strong> approve() checks approved.jsonl first; if found, returns existing record without re-posting (crash-safe)</li>
+            <li><strong>Self-approval prevented:</strong> ApprovalError::SelfApproval if the requester tries to approve or reject; ApprovalError::DuplicateApprover if someone signs twice</li>
+            <li><strong>Idempotent submit:</strong> resubmitting the same idempotency_key returns the existing request; a different entry under the same key is ApprovalError::IdempotencyConflict</li>
+            <li><strong>Crash-safe approve:</strong> approve() checks approved.jsonl first; if found, returns the existing record without re-posting</li>
+            <li><strong>Failed post:</strong> if post_fn fails, the request stays pending and can be approved again (ApprovalError::PostFailed)</li>
             <li><strong>Atomic rename:</strong> pending.jsonl.tmp → pending.jsonl (Unix atomic)</li>
             <li><strong>All state changes fsync'd</strong> before returning</li>
             <li><strong>Audit events</strong> written before every state change; a failed write refuses the change</li>
@@ -749,31 +762,38 @@ impl DbVerifyingKey {
           <h3 style="margin-bottom:8px;">ApprovalRecord Structure</h3>
           <pre style="font-size:0.72rem;">pub struct ApprovalRecord {
     pub id: Uuid,
-    pub status: ApprovalStatus,
-    pub submitter_id: String,
-    pub approver_id: Option&lt;String&gt;,
+    pub status: ApprovalStatus,       // Pending | Approved | Rejected
+    pub kind: RequestKind,            // Entry | Correction { original_sequence,
+                                      //   original_entry_id, reason }
+    pub requested_by: String,
+    pub agent: Option&lt;AgentContext&gt;,  // MCP session_id + client_name
+    pub entries: Vec&lt;EntrySpec&gt;,      // posted in order once approved
+    pub idempotency_key: String,
+    pub required_approvals: u8,
+    pub risk: String,                 // why required_approvals has its value
+    pub approvals: Vec&lt;Signoff&gt;,      // { approver, at }
+    pub rejected_by: Option&lt;String&gt;,
     pub reject_reason: Option&lt;String&gt;,
     pub submitted_at: DateTime&lt;Utc&gt;,
     pub decided_at: Option&lt;DateTime&lt;Utc&gt;&gt;,
-    pub entry_payload_hex: String, // bincode-encoded entry, hex
-    pub description: String,
-    pub domain: String,
+    pub posted: Vec&lt;PostedEntry&gt;,     // { entry_id, sequence, chain_hash }
 }</pre>
         </div>
       </div>
       <h3 style="margin-top:16px;margin-bottom:8px;">Four-Eyes Queue API</h3>
-      <pre>// Submit entry for approval
-fn submit(entry_bytes: &amp;[u8], description, domain, submitter_id) -&gt; Result&lt;ApprovalRecord&gt;
+      <pre>// Submit a request; Submission { record, created } (created = false on a resubmit)
+fn submit(&amp;self, request: NewRequest) -&gt; Result&lt;Submission, ApprovalError&gt;
 
-// Approve — posts via post_fn callback if approver != submitter
-fn approve(approval_id: Uuid, approver_id, post_fn: FnOnce(&amp;[u8]) -&gt; Result&lt;(), String&gt;) -&gt; Result&lt;ApprovalRecord&gt;
+// Record a sign-off; the last required one posts every entry via post_fn
+fn approve&lt;F&gt;(&amp;self, id: Uuid, approver: &amp;str, post_fn: F) -&gt; Result&lt;ApprovalRecord, ApprovalError&gt;
+    where F: FnOnce(&amp;ApprovalRecord) -&gt; Result&lt;Vec&lt;PostedEntry&gt;, String&gt;
 
-// Reject — entry is NOT posted
-fn reject(approval_id: Uuid, approver_id, reason) -&gt; Result&lt;ApprovalRecord&gt;
+// Reject — nothing is posted; a non-empty reason is required
+fn reject(&amp;self, id: Uuid, by: &amp;str, reason: &amp;str) -&gt; Result&lt;ApprovalRecord, ApprovalError&gt;
 
-// Query pending queue
-fn list_pending() -&gt; Vec&lt;ApprovalRecord&gt;
-fn get(id: Uuid) -&gt; Option&lt;ApprovalRecord&gt;</pre>
+// Pending requests, oldest first; look up a request in any state
+fn list_pending(&amp;self) -&gt; Vec&lt;ApprovalRecord&gt;
+fn get(&amp;self, id: Uuid) -&gt; Result&lt;Option&lt;ApprovalRecord&gt;, ApprovalError&gt;</pre>
     </div>
   </div>
 </div>
@@ -848,6 +868,9 @@ fn get(id: Uuid) -&gt; Option&lt;ApprovalRecord&gt;</pre>
       <p style="font-size:0.82rem;color:var(--text-muted);margin-bottom:12px;">
         Generated via <span class="mono">vledger compliance-report --standard pci-dss</span>. Typical date range: last year.
       </p>
+      <p style="font-size:0.82rem;margin-bottom:12px;padding:8px 10px;border-left:3px solid var(--rule-review);background:var(--bg-page);">
+        <strong>Known report labelling issue:</strong> Req 3.4, 4.2 and 10.3 reuse the SOC 2 checks, so the current report lists them under the SOC 2 IDs <span class="mono">CC6.6</span>, <span class="mono">CC6.7</span> and <span class="mono">CC7.2</span>. Each card below shows the ID the report actually prints. The check results are correct; only the control IDs are wrong.
+      </p>
       <div class="compliance-grid">
         <div class="control-card control-fail">
           <div class="ctrl-id">PCI-2.2</div>
@@ -855,7 +878,7 @@ fn get(id: Uuid) -&gt; Option&lt;ApprovalRecord&gt;</pre>
           <div class="ctrl-desc">FAIL if keys/MASTER_KEY_PLACEHOLDER.txt exists (key is on disk, not in HSM). PASS if that file is absent. Action: move master key to HSM and delete the placeholder.</div>
         </div>
         <div class="control-card control-pass">
-          <div class="ctrl-id">PCI-3.4</div>
+          <div class="ctrl-id">PCI-3.4 <span style="font-weight:400;">(report prints CC6.6)</span></div>
           <div class="ctrl-title">Cardholder data protected at rest</div>
           <div class="ctrl-desc">All page-store files encrypted AES-256-GCM. Checked: pages/ directory exists.</div>
         </div>
@@ -865,14 +888,14 @@ fn get(id: Uuid) -&gt; Option&lt;ApprovalRecord&gt;</pre>
           <div class="ctrl-desc">Parses keys/key_source.json backend. PASS: py_hsm, remote_py_hsm, vault, aws_kms. FAIL: env or file backend. WARN: unknown backend. FAIL: no config found.</div>
         </div>
         <div class="control-card control-warn">
-          <div class="ctrl-id">PCI-4.2</div>
+          <div class="ctrl-id">PCI-4.2 <span style="font-weight:400;">(report prints CC6.7)</span></div>
           <div class="ctrl-title">Transmission encryption</div>
           <div class="ctrl-desc">Same as CC6.7 — CA-signed cert required for PASS. WARN with self-signed cert.</div>
         </div>
         <div class="control-card control-pass">
           <div class="ctrl-id">PCI-7.1</div>
           <div class="ctrl-title">Restrict access — four-eyes enforcement</div>
-          <div class="ctrl-desc">Four-eyes dual-control approval is built into the engine at the type-system level. Checked: catalog/VERSION exists. Confirmed: the approval queue (vledger approval) is always available.</div>
+          <div class="ctrl-desc">Four-eyes is enforced in LedgerStore::post_entry for accounts with require_four_eyes=true, with the vledger-foureyes approval queue for sign-off. Checked: catalog/VERSION exists (N/A if the database is not initialised). The check does not inspect account policy or the queue itself.</div>
         </div>
         <div class="control-card control-pass">
           <div class="ctrl-id">PCI-10.2</div>
@@ -880,7 +903,7 @@ fn get(id: Uuid) -&gt; Option&lt;ApprovalRecord&gt;</pre>
           <div class="ctrl-desc">Checked: audit/audit.log exists. All QueryExecuted, EntryPosted, AuthEvent events recorded. File size reported.</div>
         </div>
         <div class="control-card control-pass">
-          <div class="ctrl-id">PCI-10.3</div>
+          <div class="ctrl-id">PCI-10.3 <span style="font-weight:400;">(report prints CC7.2)</span></div>
           <div class="ctrl-title">Protect audit trails from destruction</div>
           <div class="ctrl-desc">Calls AuditLog::verify_chain(). The WORM log is opened O_APPEND only — no seek, no truncate. fsync on every write.</div>
         </div>
@@ -930,8 +953,8 @@ fn get(id: Uuid) -&gt; Option&lt;ApprovalRecord&gt;</pre>
         <thead><tr><th>Language</th><th>Key Methods</th><th>Account ID Validation</th></tr></thead>
         <tbody>
           <tr><td>Python</td><td>connect(), query(), execute(), balance(account), verify_chain(), close(), reconnect()</td><td rowspan="3"><span class="mono">^[A-Za-z0-9_\-\.:]{1,128}$</span> — all three clients enforce this before SQL interpolation.</td></tr>
-          <tr><td>TypeScript</td><td>connect(), query(), execute(), close()</td></tr>
-          <tr><td>Go</td><td>Connect(), Query(), Execute(), Close()</td></tr>
+          <tr><td>TypeScript</td><td>connect(), query(), execute(), balance(account), verifyChain(), close()</td></tr>
+          <tr><td>Go</td><td>Connect(), Query(), Execute(), Balance(account), VerifyChain(), Close(), Reconnect()</td></tr>
         </tbody>
       </table>
       <p style="font-size:0.78rem;color:var(--text-muted);margin-top:8px;">TLS 1.3 mandatory. Loopback connections (127.0.0.1, ::1, localhost) accept self-signed certs with a warning. Non-loopback requires tls_ca_cert. pgwire (port 5432) enables psql, DBeaver, any PostgreSQL driver. MCP server (port 3000) provides 21 tools for local AI models via Ollama (mcp-ollama.py: granite4.2:8b, qwen3.5:9b, gemma4:e4b, gpt-oss:20b).</p>
@@ -946,37 +969,36 @@ fn get(id: Uuid) -&gt; Option&lt;ApprovalRecord&gt;</pre>
 <div id="view-rules" class="view">
   <div class="card">
     <h1 style="font-size:1.4rem;">Determinism + Probabilism</h1>
-    <p style="color:var(--text-muted);margin-bottom:16px;">The same request always gets the same route. AI reads and drafts; your rules check and decide; a compliance manager approves every result before it reaches an auditor or regulator.</p>
+    <p style="color:var(--text-muted);margin-bottom:16px;">The same request always gets the same route. Your rules check and decide; a template drafts the explanation (no AI in this demo); a compliance manager approves every result before it reaches an auditor or regulator.</p>
 
-    <h2>Same request, 3 runs</h2>
-    <p style="font-size:0.82rem;color:var(--text-muted);margin-bottom:12px;">Different drafts. One route. Determinism holds. (T1 — typical clear transaction)</p>
+    <h2>Same request, 3 drafts</h2>
+    <p style="font-size:0.82rem;color:var(--text-muted);margin-bottom:12px;">Different drafts. One route. Determinism holds. (T1 — typical clear transaction; the three draft templates the page picks from at random)</p>
     <div class="three-runs">
       <table>
-        <thead><tr><th>Run</th><th>Route (rules — never varies)</th><th>Audit Draft (AI — wording varies)</th></tr></thead>
-        <tbody>
-          <tr><td class="mono">1</td><td><span class="badge badge-approve">CLEAR</span> via R10</td><td style="border-left:3px solid var(--accent);">"Transaction TXN-00412 cleared. BLAKE3 hash integrity confirmed. Counterparty CP-119 is on the allow-list. Amount $12,000 within $50,000 threshold. No anomalies. Route: proceed to manager sign-off."</td></tr>
-          <tr><td class="mono">2</td><td><span class="badge badge-approve">CLEAR</span> via R10</td><td style="border-left:3px solid var(--accent);">"TXN-00412 verified. Hash chain intact, Merkle proof valid, $12,000 not above the escalation threshold. Counterparty is allow-listed. Cleared for audit submission."</td></tr>
-          <tr><td class="mono">3</td><td><span class="badge badge-approve">CLEAR</span> via R10</td><td style="border-left:3px solid var(--accent);">"All VectorLedger integrity checks passed for TXN-00412. Content hash match, unbroken chain, valid Merkle proof, allow-listed counterparty. Proceed to compliance manager sign-off."</td></tr>
-        </tbody>
+        <thead><tr><th>Template</th><th>Route (rules — never varies)</th><th>Audit Draft (template — wording varies)</th></tr></thead>
+        <tbody id="three-runs-tbody"></tbody>
       </table>
     </div>
 
     <h2>Check loop</h2>
-    <p style="font-size:0.82rem;margin-bottom:16px;">
-      <strong>AI reads</strong> → rules validate all fields (evidence checks: every number must appear in source; null stays null, never 0) → one retry with errors → analyst asked for missing fields → compliance manager reviews anything unverified → every manager correction becomes a new test → <strong>weekly: manager re-checks 10 auto-routed cases</strong> (spot-sample of cases routed without a person, per four-eyes governance).
+    <p style="font-size:0.82rem;margin-bottom:8px;">
+      <strong>Implemented in this page:</strong> rules validate every field (R1 stops on anything missing or malformed) → rules decide the route → a template draft is checked by D1–D4 (route wording, only real field values and the threshold, no decision words, ≤60 words) → compliance manager sign-off is required on every result.
+    </p>
+    <p style="font-size:0.82rem;color:var(--text-muted);margin-bottom:16px;">
+      <em>Design target; not implemented:</em> AI reads the entry → one retry with errors → analyst asked for missing fields → every manager correction becomes a new test → weekly, the manager re-checks 10 auto-routed cases.
     </p>
 
     <hr class="divider" />
     <h2>Your business rules, in plain English</h2>
-    <p style="font-size:0.82rem;color:var(--text-muted);margin-bottom:12px;">Rule owner: Compliance Manager. Rules version 1.0 · 11 rules · 15 tests · traced. <strong>Conflict resolution: most restrictive result wins.</strong> Ranking (most→least restrictive): ESCALATE TO LEGAL &gt; ESCALATE TO COMPLIANCE MANAGER + SECOND SIGN-OFF &gt; SECOND SIGN-OFF REQUIRED &gt; CLEAR. An exception rule can add scrutiny but never remove it.</p>
+    <p style="font-size:0.82rem;color:var(--text-muted);margin-bottom:12px;">Rule owner: Compliance Manager. Rules version 1.1 · 11 rules · 17 tests · traced. <strong>Conflict resolution: most restrictive result wins.</strong> Ranking (most→least restrictive): ESCALATE TO LEGAL &gt; ROUTE TO FOUR-EYES APPROVAL QUEUE &gt; ESCALATE TO COMPLIANCE MANAGER &gt; SECOND SIGN-OFF REQUIRED &gt; CLEAR. When R5 also fired, " + SECOND SIGN-OFF" is added to a legal, four-eyes or manager result. An exception rule can add scrutiny but never remove it.</p>
     <table>
       <thead><tr><th class="mono">ID</th><th>Rule (IF … THEN …)</th><th>Output</th><th>VectorLedger invariant</th></tr></thead>
       <tbody>
-        <tr><td class="mono">R1</td><td>IF any required field (including four-eyes policy) is missing OR amount is not a positive whole number THEN stop</td><td><span class="badge badge-escalate">STOP — escalate to compliance manager</span></td><td>Invariant #3</td></tr>
+        <tr><td class="mono">R1</td><td>IF any required field (entry ID, counterparty answer and ID, hash, chain, Merkle, timestamp, reversal, four-eyes policy, and the correction method when reversal = yes) is missing OR amount is not a positive whole number OR sequence is not a whole number THEN stop</td><td><span class="badge badge-escalate">STOP — escalate to compliance manager</span></td><td>Invariant #3</td></tr>
         <tr><td class="mono">R2</td><td>IF BLAKE3 content_hash does not match ledger record THEN flag HASH_MISMATCH</td><td><span class="badge badge-escalate">ESCALATE TO LEGAL</span></td><td>Invariant #14 (hash chain)</td></tr>
         <tr><td class="mono">R3</td><td>IF prior chain_hash does not link to preceding entry THEN flag CHAIN_BREAK</td><td><span class="badge badge-escalate">ESCALATE TO LEGAL</span></td><td>Invariant #14 (hash chain)</td></tr>
         <tr><td class="mono">R4</td><td>IF reversal = yes AND correction_method = silent_edit THEN flag IMPROPER_REVERSAL</td><td><span class="badge badge-escalate">ESCALATE TO LEGAL</span></td><td>the append-only correction model (Invariants #11–#12) (no silent edits)</td></tr>
-        <tr><td class="mono">R5</td><td>IF amount &gt; 5,000,000 minor units ($50,000.00) THEN require second sign-off from manager AND legal</td><td><span class="badge badge-review">SECOND SIGN-OFF REQUIRED</span></td><td>Related: Invariant #8 (exposure limits)</td></tr>
+        <tr><td class="mono">R5</td><td>IF amount &gt; 5,000,000 minor units ($50,000.00) THEN flag SECOND_SIGN_OFF_REQUIRED (a second sign-off in addition to the compliance manager's)</td><td><span class="badge badge-review">SECOND SIGN-OFF REQUIRED</span></td><td>Related: Invariant #8 (exposure limits)</td></tr>
         <tr><td class="mono">R6</td><td>IF counterparty NOT on approved list THEN flag UNAPPROVED_COUNTERPARTY</td><td><span class="badge badge-review">ESCALATE TO COMPLIANCE MANAGER</span></td><td>Counterparty control</td></tr>
         <tr><td class="mono">R7</td><td>IF Merkle proof verification fails THEN flag MERKLE_FAIL</td><td><span class="badge badge-escalate">ESCALATE TO LEGAL</span></td><td>Merkle commitment (not a numbered invariant)</td></tr>
         <tr><td class="mono">R8</td><td>IF timestamp is earlier than prior entry THEN flag TIMESTAMP_ANOMALY</td><td><span class="badge badge-review">ESCALATE TO COMPLIANCE MANAGER</span></td><td>Invariant #13 (sequence ordering)</td></tr>
@@ -989,13 +1011,14 @@ fn get(id: Uuid) -&gt; Option&lt;ApprovalRecord&gt;</pre>
 
     <hr class="divider" />
     <h2>Expert rules as code (rules.py)</h2>
+    <p style="font-size:0.82rem;color:var(--text-muted);margin-bottom:8px;">A Python port of the JavaScript engine that decides cases in this page, for engineers to review and keep. It is not a file in this repository and is not run by the page.</p>
     <pre id="rules-py-display"></pre>
     <div class="btn-row" style="margin-top:8px;">
       <button class="btn btn-secondary" onclick="copyRules()">Copy rules.py</button>
     </div>
 
     <hr class="divider" />
-    <h2>Parity table — all 15 test cases</h2>
+    <h2>Parity table — all 17 test cases</h2>
     <table class="parity-table">
       <thead><tr><th>ID</th><th>Input summary</th><th>Expected</th><th>Actual (JS engine)</th><th>Match</th></tr></thead>
       <tbody id="parity-tbody"></tbody>
@@ -1003,7 +1026,7 @@ fn get(id: Uuid) -&gt; Option&lt;ApprovalRecord&gt;</pre>
 
     <hr class="divider" />
     <h2>Stress Test</h2>
-    <p style="font-size:0.82rem;color:var(--text-muted);margin-bottom:8px;">Runs all 15 test cases 10 times each. Same input must always produce the same output (determinism check).</p>
+    <p style="font-size:0.82rem;color:var(--text-muted);margin-bottom:8px;">Runs all 17 test cases 10 times each. Same input must always produce the same output (determinism check).</p>
     <button class="btn btn-secondary" onclick="runStressTest()">Run Stress Test</button>
     <div id="stress-output" class="selftest-result" style="display:none;margin-top:12px;"></div>
   </div>
@@ -1017,7 +1040,7 @@ fn get(id: Uuid) -&gt; Option&lt;ApprovalRecord&gt;</pre>
   <div class="card">
     <h2>Executive Readout</h2>
     <div class="readout-rec" id="readout-rec">
-      <strong>Recommendation:</strong> Fund the pilot now — all 11 rules are deterministic, every decision has a trace, and the case pays back at any adoption above 6.6%. Scoped slice: AI-assisted VectorLedger transaction investigation (BLAKE3 hash chain · Merkle proof · threshold · counterparty checks + narrative draft) for the compliance analyst team, wave 1. Conservative payback: <span id="readout-payback">—</span> months at 16% adoption and $15K build cost (ASSUMED). What has to be true: 6.6% adoption at 45 min saved for a 12-month payback — well within reach. The ask: compliance manager as sponsor · 3 analysts in wave 1 · VectorLedger data access · IT security sign-off.
+      <strong>Recommendation:</strong> Fund a 90-day pilot — all 11 rules are deterministic and every decision has a trace. Scoped slice: rules-based VectorLedger transaction investigation (BLAKE3 hash chain · Merkle proof · threshold · counterparty checks + template narrative draft) for the compliance analyst team, wave 1. Conservative payback: <span id="readout-payback">—</span> months at 16% adoption and $15K build cost (ASSUMED). What has to be true for a 12-month payback: <span class="js-breakeven-adoption">—</span> adoption at 45 min saved, or the Base case (50% adoption, payback <span class="js-base-payback">—</span> months). The pilot should measure real adoption before wave 2 is funded. The ask: compliance manager as sponsor · 3 analysts in wave 1 · VectorLedger data access · IT security sign-off.
     </div>
 
     <h2>ROI — Live</h2>
@@ -1034,8 +1057,8 @@ fn get(id: Uuid) -&gt; Option&lt;ApprovalRecord&gt;</pre>
     <p style="font-size:0.78rem;color:var(--text-muted);">
       N=30 flags/wk · W=48 wks · C=$75/hr · B=$15,000 (build+training) · R=$3,600/yr (licenses+support) · S: Conservative 45 min / Base 56.5 min / Stretch 68 min · All ASSUMED
     </p>
-    <p style="font-size:0.78rem;color:var(--text-muted);margin-top:4px;"><strong>What has to be true:</strong> 6.6% adoption at 45 min saved for a 12-month payback. Conservative at 16% reaches payback in ~12.6 months. Increasing minutes saved or reducing build cost shortens it significantly.</p>
-    <p style="font-size:0.78rem;color:var(--text-muted);margin-top:4px;"><strong>Cost sensitivity:</strong> At 5× build cost ($75K one-time), Conservative payback ≈ 56 months. At $5K build cost (pilot only), Conservative payback ≈ 10.4 months.</p>
+    <p style="font-size:0.78rem;color:var(--text-muted);margin-top:4px;"><strong>What has to be true:</strong> <span class="js-breakeven-adoption">—</span> adoption at 45 min saved for a 12-month payback. Conservative at 16% reaches payback in <span class="js-cons-payback">—</span> months. Increasing minutes saved or reducing build cost shortens it.</p>
+    <p style="font-size:0.78rem;color:var(--text-muted);margin-top:4px;"><strong>Cost sensitivity:</strong> At 5× build cost ($75K one-time), Conservative payback ≈ <span class="js-cons-payback-75k">—</span> months. At $5K build cost (pilot only), Conservative payback ≈ <span class="js-cons-payback-5k">—</span> months.</p>
 
     <hr class="divider" />
     <h2>Self-Test — Live</h2>
@@ -1045,10 +1068,10 @@ fn get(id: Uuid) -&gt; Option&lt;ApprovalRecord&gt;</pre>
     <hr class="divider" />
     <h2>Quality Bar</h2>
     <div class="quality-bar">
-      <div class="qb-item"><div class="qb-dot qb-green"></div><span><strong>Explainable:</strong> BLAKE3 rule trace on every result, per VectorLedger invariants</span></div>
-      <div class="qb-item"><div class="qb-dot qb-green"></div><span><strong>Tested:</strong> 15 cases traced, worst case (T8) included — all flags fired</span></div>
+      <div class="qb-item"><div class="qb-dot qb-green"></div><span><strong>Explainable:</strong> rule trace on every result, mapped to VectorLedger invariants</span></div>
+      <div class="qb-item"><div class="qb-dot qb-green"></div><span><strong>Tested:</strong> 17 cases traced, worst case (T8) included — all flags fired; each case must fire exactly its expected rules</span></div>
       <div class="qb-item"><div class="qb-dot qb-yellow"></div><span><strong>Reviewed:</strong> role-play only — real compliance analyst review pending</span></div>
-      <div class="qb-item"><div class="qb-dot qb-green"></div><span><strong>Priced:</strong> Conservative payback ~12.6 months (ASSUMED)</span></div>
+      <div class="qb-item"><div class="qb-dot qb-yellow"></div><span><strong>Priced:</strong> Conservative payback ~<span class="js-cons-payback">—</span> months; 12 months needs <span class="js-breakeven-adoption">—</span> adoption (ASSUMED)</span></div>
     </div>
 
     <hr class="divider" />
@@ -1065,7 +1088,7 @@ fn get(id: Uuid) -&gt; Option&lt;ApprovalRecord&gt;</pre>
     <hr class="divider" />
     <h2>The Ask</h2>
     <p style="font-size:0.85rem;">Sponsor: Compliance Manager &nbsp;·&nbsp; Wave 1: 3 compliance analysts &nbsp;·&nbsp; Data access: VectorLedger transaction ledger (read-only through the gateway) &nbsp;·&nbsp; IT/Security sign-off required &nbsp;·&nbsp; Budget: ~$15,000 build + $3,600/year run (ASSUMED) &nbsp;·&nbsp; Timeline: 90-day pilot</p>
-    <p style="font-size:0.75rem;color:var(--text-muted);margin-top:8px;">RULES v1.0 · 11 RULES · 15 TESTS · LEDGER-BACKED INVESTIGATIONS · OFFLINE RULE LAB FOR SCENARIOS · VectorLedger v2.3.5 · VectorGuard Labs</p>
+    <p style="font-size:0.75rem;color:var(--text-muted);margin-top:8px;">RULES v1.1 · 11 RULES · 17 TESTS · LEDGER-BACKED INVESTIGATIONS · OFFLINE RULE LAB FOR SCENARIOS · VectorLedger v2.3.5 · VectorGuard Labs</p>
   </div>
 </div>
 
@@ -1123,6 +1146,8 @@ const SCENARIOS = {
   M1:  { txn_id:'TXN-00100', sequence:'100', amount:'12.5', counterparty:'CP-119', counterparty_approved:'yes', hash_match:'yes', prior_hash_match:'yes', merkle:'yes', timestamp:'yes', reversal:'no', correction:'', foureyes_required:'no', domain:'prod' },
   M2:  { txn_id:'TXN-00101', sequence:'101', amount:'1e3', counterparty:'CP-119', counterparty_approved:'yes', hash_match:'yes', prior_hash_match:'yes', merkle:'yes', timestamp:'yes', reversal:'no', correction:'', foureyes_required:'no', domain:'prod' },
   M3:  { txn_id:'TXN-00102', sequence:'102', amount:'-500', counterparty:'CP-119', counterparty_approved:'yes', hash_match:'yes', prior_hash_match:'yes', merkle:'yes', timestamp:'yes', reversal:'no', correction:'', foureyes_required:'no', domain:'prod' },
+  M4:  { txn_id:'TXN-00103', sequence:'103', amount:'1200000', counterparty:'CP-119', counterparty_approved:'yes', hash_match:'yes', prior_hash_match:'yes', merkle:'yes', timestamp:'yes', reversal:'', correction:'', foureyes_required:'no', domain:'prod' },
+  M5:  { txn_id:'TXN-00104', sequence:'104', amount:'1200000', counterparty:'CP-119', counterparty_approved:'yes', hash_match:'yes', prior_hash_match:'yes', merkle:'yes', timestamp:'yes', reversal:'yes', correction:'', foureyes_required:'no', domain:'prod' },
 };
 
 function loadScenario(id) {
@@ -1201,7 +1226,8 @@ function runRules(inputs, threshold = currentThreshold()) {
   const seqResult = validateSequence(inputs.sequence_raw);
   const missing = !inputs.txn_id || !inputs.counterparty_approved || (inputs.counterparty_approved !== 'na' && !inputs.counterparty_id) ||
                   !inputs.hash_match || !inputs.prior_hash_match || !inputs.merkle ||
-                  !inputs.timestamp_valid || !inputs.foureyes_required;
+                  !inputs.timestamp_valid || !inputs.foureyes_required || !inputs.reversal ||
+                  (inputs.reversal === 'yes' && !inputs.correction_method);
   if (missing || !amtResult.valid || !seqResult.valid) {
     fired.push('R1');
     const reason = !amtResult.valid ? amtResult.reason :
@@ -1279,8 +1305,7 @@ function runRules(inputs, threshold = currentThreshold()) {
 }
 
 // ── DRAFT GENERATOR ───────────────────────────────────────
-function generateDraft(res, inputs, threshold) {
-  if (res.severity !== 'clear') return null;
+function draftTemplates(res, inputs, threshold) {
   const domain = inputs.domain ? ` [${inputs.domain}]` : '';
   const seqStr = res.seq ? ` (seq #${res.seq})` : '';
   const drafts = [
@@ -1288,6 +1313,12 @@ function generateDraft(res, inputs, threshold) {
     `${inputs.txn_id}${seqStr} verified. VectorLedger chain intact, Merkle proof valid, ${fmtUSD(res.amount)} not above the escalation threshold. ${inputs.counterparty_approved === 'na' ? 'No counterparty recorded (R6 not evaluated).' : 'Counterparty ' + inputs.counterparty_id + ' is allow-listed.'} Cleared for audit submission.`,
     `All VectorLedger integrity checks passed for ${inputs.txn_id}${seqStr}. BLAKE3 hash match, unbroken chain_hash linkage, valid Merkle proof, ${inputs.counterparty_approved === 'na' ? 'no counterparty recorded (R6 not evaluated)' : 'allow-listed counterparty'}. Amount ${fmtUSD(res.amount)} within threshold. Proceed to compliance manager sign-off.`,
   ];
+  return drafts;
+}
+
+function generateDraft(res, inputs, threshold) {
+  if (res.severity !== 'clear') return null;
+  const drafts = draftTemplates(res, inputs, threshold);
   return drafts[Math.floor(Math.random() * drafts.length)];
 }
 
@@ -1411,7 +1442,7 @@ function runInvestigation() {
   html += `<div class="rule-trace">`;
   const allRules = ['R1','R2','R3','R4','R5','R6','R7','R8','R9','R10','R11'];
   const ruleLabels = {
-    R1: 'Missing/invalid field (including four-eyes policy) → STOP (Invariant #3)',
+    R1: 'Missing/invalid field (including reversal, correction method and four-eyes policy) → STOP (Invariant #3)',
     R2: 'BLAKE3 content_hash mismatch → HASH_MISMATCH (Invariant #14)',
     R3: 'Prior chain_hash linkage broken → CHAIN_BREAK (Invariant #14)',
     R4: 'Reversal as silent_edit → IMPROPER_REVERSAL (append-only correction model; Invariants #11–#12)',
@@ -1458,7 +1489,7 @@ function runInvestigation() {
       <table style="margin-top:10px;font-size:0.8rem;">
         <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Ledger evidence</td><td>${ledgerMode ? 'Accounts requiring approval: ' + esc(accounts) + ' · status ' + esc(status) + (approvedBy ? ' · approved_by ' + esc(approvedBy) : ' · no approved_by recorded') : 'Offline scenario; no ledger state'}</td></tr>
         <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Rule</td><td>Second sign-off is required before this entry can be treated as approved. Self-approval is prevented by ApprovalError::SelfApproval when the approver is the requester.</td></tr>
-        <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Queue</td><td><span class="mono">vledger-data/foureyes/pending.jsonl</span> — the gateway is read-only; approve or reject with <span class="mono">vledger approval approve|reject &lt;id&gt;</span>. This page does not write to the queue.</td></tr>
+        <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Queue</td><td><span class="mono">&lt;data_dir&gt;/foureyes/pending.jsonl</span> — the gateway is read-only; approve or reject with <span class="mono">vledger approval approve|reject &lt;id&gt;</span>. This page does not write to the queue.</td></tr>
         <tr><td style="color:var(--text-muted);padding:3px 12px 3px 0;font-weight:600;">Audit</td><td>approval_requested → approval_granted / approval_rejected → approved_entry_posted events are written to the WORM log by the approval queue.</td></tr>
       </table>
       ${ledgerMode ? '' : `<div class="btn-row" style="margin-top:8px;">
@@ -1497,7 +1528,7 @@ function runInvestigation() {
   </div>`;
 
   html += liveEvidenceHtml();
-  html += `<p style="font-family:var(--mono);font-size:0.72rem;color:var(--text-muted);margin-top:12px;">RULES v1.0 · 11 RULES · ${LIVE.fromLedger ? 'LEDGER SOURCE OF TRUTH · R5 threshold and counterparty allow-list are gateway policy · draft text is a template' : 'OFFLINE RULE LAB · SYNTHETIC SCENARIO · NOT LEDGER EVIDENCE'} · VectorLedger v2.3.5</p>`;
+  html += `<p style="font-family:var(--mono);font-size:0.72rem;color:var(--text-muted);margin-top:12px;">RULES v1.1 · 11 RULES · ${LIVE.fromLedger ? 'LEDGER SOURCE OF TRUTH · R5 threshold, counterparty allow-list and correction method are gateway policy · draft text is a template' : 'OFFLINE RULE LAB · SYNTHETIC SCENARIO · NOT LEDGER EVIDENCE'} · VectorLedger v2.3.5</p>`;
 
   document.getElementById('output-empty').style.display = 'none';
   document.getElementById('output-content').style.display = 'block';
@@ -1522,7 +1553,14 @@ const TEST_CASES = [
   { id:'M1',  inputs: SCENARIOS.M1,  expectedSeverity:'stop',     expectedFired:['R1'] },
   { id:'M2',  inputs: SCENARIOS.M2,  expectedSeverity:'stop',     expectedFired:['R1'] },
   { id:'M3',  inputs: SCENARIOS.M3,  expectedSeverity:'stop',     expectedFired:['R1'] },
+  { id:'M4',  inputs: SCENARIOS.M4,  expectedSeverity:'stop',     expectedFired:['R1'] },
+  { id:'M5',  inputs: SCENARIOS.M5,  expectedSeverity:'stop',     expectedFired:['R1'] },
 ];
+
+// A case passes only if exactly the expected rules fired — no missing, no extra.
+function firedExactly(fired, expected) {
+  return fired.length === expected.length && expected.every(r => fired.includes(r));
+}
 
 function scenarioToInputs(s) {
   return {
@@ -1537,15 +1575,15 @@ function scenarioToInputs(s) {
 
 function runSelfTest() {
   let passed = 0; const total = TEST_CASES.length; const lines = [];
-  lines.push('SELF-TEST — 15 cases (T1–T12, M1–M3) · JavaScript rules engine');
+  lines.push(`SELF-TEST — ${total} cases (T1–T12, M1–M5) · JavaScript rules engine`);
   lines.push('');
   TEST_CASES.forEach(tc => {
     const res = runRules(scenarioToInputs(tc.inputs), DEFAULT_THRESHOLD_AMOUNT);
     const severityMatch = res.severity === tc.expectedSeverity;
-    const firedMatch = tc.expectedFired.every(r => res.fired.includes(r));
+    const firedMatch = firedExactly(res.fired, tc.expectedFired);
     const ok = severityMatch && firedMatch;
     if (ok) passed++;
-    lines.push(`${ok ? '✓ PASS' : '✗ FAIL'} ${tc.id}: severity=${res.severity} (exp ${tc.expectedSeverity}) | fired=[${res.fired.join(',')}] (exp includes [${tc.expectedFired.join(',')}])`);
+    lines.push(`${ok ? '✓ PASS' : '✗ FAIL'} ${tc.id}: severity=${res.severity} (exp ${tc.expectedSeverity}) | fired=[${res.fired.join(',')}] (exp exactly [${tc.expectedFired.join(',')}])`);
   });
   lines.push('');
   lines.push(`Result: ${passed} / ${total} passed${passed === total ? ' — all tests pass ✓' : ' — FIX BEFORE SHIP'}`);
@@ -1557,7 +1595,7 @@ function runReadoutSelfTest() {
   let passed = 0;
   TEST_CASES.forEach(tc => {
     const res = runRules(scenarioToInputs(tc.inputs), DEFAULT_THRESHOLD_AMOUNT);
-    if (res.severity === tc.expectedSeverity && tc.expectedFired.every(r => res.fired.includes(r))) passed++;
+    if (res.severity === tc.expectedSeverity && firedExactly(res.fired, tc.expectedFired)) passed++;
   });
   const total = TEST_CASES.length;
   document.getElementById('readout-selftest').innerHTML =
@@ -1596,13 +1634,17 @@ const ROI_PARAMS = {
   stretch:      { a: 0.84, S: 68   },
 };
 
-function calcROI(scenario) {
+// Payback model: 3-month build, then (build + one quarter of run cost) recovered
+// from monthly net value.
+const BUILD_MONTHS = 3;
+
+function calcROI(scenario, buildCost = ROI_PARAMS.B) {
   const p = ROI_PARAMS;
   const s = ROI_PARAMS[scenario];
   const hours = p.N * p.W * (s.S / 60) * s.a;
   const value = hours * p.C;
   const monthlyNet = (value - p.R) / 12;
-  const payback = monthlyNet <= 0 ? null : 3 + (p.B + p.R / 4) / monthlyNet;
+  const payback = monthlyNet <= 0 ? null : BUILD_MONTHS + (buildCost + p.R / 4) / monthlyNet;
   return {
     hours: Math.round(hours),
     value: Math.round(value),
@@ -1622,19 +1664,32 @@ function setROI(scenario, btn) {
   if (r.paybackNum !== null) {
     paybackEl.style.color = r.paybackNum <= 12 ? 'var(--rule-approve)' : r.paybackNum <= 24 ? 'var(--rule-review)' : 'var(--rule-escalate)';
   }
-  // Update KPI tile and readout
+  // Update KPI tile and every readout sentence from the same formula
   const cons = calcROI('conservative');
   document.getElementById('kpi-payback').textContent = cons.payback + ' mo';
   document.getElementById('readout-payback').textContent = cons.payback;
+  const fill = (cls, text) => document.querySelectorAll('.' + cls).forEach(el => { el.textContent = text; });
+  fill('js-cons-payback', cons.payback);
+  fill('js-base-payback', calcROI('base').payback);
+  fill('js-cons-payback-75k', calcROI('conservative', ROI_PARAMS.B * 5).payback);
+  fill('js-cons-payback-5k', calcROI('conservative', 5000).payback);
+  fill('js-breakeven-adoption', (breakEvenAdoption(12, ROI_PARAMS.conservative.S) * 100).toFixed(1) + '%');
+}
+
+// Adoption rate at which payback equals targetMonths, for S minutes saved per case.
+function breakEvenAdoption(targetMonths, minutesSaved) {
+  const p = ROI_PARAMS;
+  const requiredValue = p.R + 12 * (p.B + p.R / 4) / (targetMonths - BUILD_MONTHS);
+  return requiredValue / (p.N * p.W * (minutesSaved / 60) * p.C);
 }
 
 // ── RULES MODULE VIEW ─────────────────────────────────────
 function buildRulesView() {
   // Python source — verbatim module (RULES_PY)
   const py = `# rules.py — VectorLedger Transaction Investigation
-# Version 1.0 · 11 rules · 15 tests
-# Implements VectorLedger financial invariants in Python.
-# This module decides every case in the app. An engineer keeps this.
+# Version 1.1 · 11 rules · 17 tests
+# Python port of the JavaScript rules engine that decides every case in the
+# page, mapped to VectorLedger financial invariants. An engineer keeps this.
 # Standard library only — runs in any Python 3.8+ environment.
 
 import re
@@ -1673,7 +1728,7 @@ def validate_sequence(raw):
 # ── Rules engine ────────────────────────────────────────────────────
 def run_rules(txn_id, amount_raw, counterparty_id, counterparty_approved,
               hash_match, prior_hash_match, merkle_valid, timestamp_valid,
-              reversal, correction_method, foureyes_required="no",
+              reversal, correction_method, foureyes_required=None,
               sequence_raw=None, domain=None):
     """
     Run all 11 VectorLedger investigation rules.
@@ -1692,7 +1747,8 @@ def run_rules(txn_id, amount_raw, counterparty_id, counterparty_approved,
     required_fields = all([txn_id, counterparty_approved,
                            (counterparty_approved == "na" or counterparty_id),
                            hash_match, prior_hash_match, merkle_valid, timestamp_valid,
-                           foureyes_required])
+                           foureyes_required, reversal,
+                           (reversal != "yes" or correction_method)])
     if not required_fields or amt_err or seq_err:
         reason = amt_err or seq_err or "One or more required fields are missing"
         return {"result": "STOP", "severity": "stop",
@@ -1781,7 +1837,7 @@ def run_rules(txn_id, amount_raw, counterparty_id, counterparty_approved,
 
 # ── Self-test ────────────────────────────────────────────────────────
 def self_test():
-    """Run all 15 scenarios. Returns (passed, total)."""
+    """Run all 17 scenarios. Returns (passed, total)."""
     cases = [
         ("T1",  dict(txn_id="TXN-00412", amount_raw=1200000,   counterparty_id="CP-119",
                      counterparty_approved="yes", hash_match="yes", prior_hash_match="yes",
@@ -1858,11 +1914,22 @@ def self_test():
                      merkle_valid="yes", timestamp_valid="yes", reversal="no",
                      correction_method="", foureyes_required="no"),
                 "stop",     ["R1"]),
+        ("M4",  dict(txn_id="TXN-00103", amount_raw=1200000,   counterparty_id="CP-119",
+                     counterparty_approved="yes", hash_match="yes", prior_hash_match="yes",
+                     merkle_valid="yes", timestamp_valid="yes", reversal="",
+                     correction_method="", foureyes_required="no"),
+                "stop",     ["R1"]),  # reversal not answered
+        ("M5",  dict(txn_id="TXN-00104", amount_raw=1200000,   counterparty_id="CP-119",
+                     counterparty_approved="yes", hash_match="yes", prior_hash_match="yes",
+                     merkle_valid="yes", timestamp_valid="yes", reversal="yes",
+                     correction_method="", foureyes_required="no"),
+                "stop",     ["R1"]),  # reversal without a correction method
     ]
     passed = 0
     for tid, inp, exp_sev, exp_fired in cases:
         r = run_rules(**inp)
-        ok = r["severity"] == exp_sev and all(f in r["fired"] for f in exp_fired)
+        # Exactly the expected rules must fire — no missing, no extra.
+        ok = r["severity"] == exp_sev and sorted(r["fired"]) == sorted(exp_fired)
         if ok: passed += 1
         status = "PASS" if ok else "FAIL"
         print(f"{status} {tid}: severity={r['severity']} fired={r['fired']}")
@@ -1880,6 +1947,14 @@ def determinism_check(inputs, runs=25):
 `;
 
   document.getElementById('rules-py-display').textContent = py;
+
+  // Same request, 3 drafts — the real templates, filled with T1
+  const t1Inputs = scenarioToInputs(SCENARIOS.T1);
+  const t1 = runRules(t1Inputs, DEFAULT_THRESHOLD_AMOUNT);
+  const runsBody = document.getElementById('three-runs-tbody');
+  runsBody.innerHTML = draftTemplates(t1, t1Inputs, DEFAULT_THRESHOLD_AMOUNT).map((d, i) =>
+    `<tr><td class="mono">${i + 1}</td><td><span class="badge badge-approve">CLEAR</span> via ${esc(t1.fired.join(', '))}</td>` +
+    `<td style="border-left:3px solid var(--accent);">"${esc(d)}"</td></tr>`).join('');
 
   // Build parity table
   const tbody = document.getElementById('parity-tbody');
@@ -1900,6 +1975,8 @@ def determinism_check(inputs, runs=25):
     { id:'M1',  summary:'Amount "12.5" — decimal rejected',                    exp:'STOP',                               expSev:'stop',     expFired:['R1'] },
     { id:'M2',  summary:'Amount "1e3" — sci notation rejected',                exp:'STOP',                               expSev:'stop',     expFired:['R1'] },
     { id:'M3',  summary:'Amount "-500" — negative rejected',                   exp:'STOP',                               expSev:'stop',     expFired:['R1'] },
+    { id:'M4',  summary:'Reversal question not answered',                      exp:'STOP',                               expSev:'stop',     expFired:['R1'] },
+    { id:'M5',  summary:'Reversal = yes, correction method missing',           exp:'STOP',                               expSev:'stop',     expFired:['R1'] },
   ];
   expected.forEach(tc => {
     const scenario = SCENARIOS[tc.id];
@@ -1907,7 +1984,7 @@ def determinism_check(inputs, runs=25):
     if (scenario) {
       const res = runRules(scenarioToInputs(scenario), DEFAULT_THRESHOLD_AMOUNT);
       actual = res.severity;
-      const ok = res.severity === tc.expSev && tc.expFired.every(r => res.fired.includes(r));
+      const ok = res.severity === tc.expSev && firedExactly(res.fired, tc.expFired);
       match = ok ? '<span class="badge badge-approve">&#10003; Match</span>' : '<span class="badge badge-escalate">&#10007; Diff</span>';
     }
     const tr = document.createElement('tr');
@@ -1950,7 +2027,7 @@ function setBanner() {
     b.innerHTML = '<strong>LEDGER SOURCE OF TRUTH</strong> · entry sequence ' + esc(LIVE.last.sequence) +
       ' read from <span class="mono">' + esc(LIVE.target || 'ledger') + '</span> through the gateway.' + extra +
       ' Hash, chain-link, Merkle (computed by the ledger), timestamp order, amount, reversal and account four-eyes policy are locked to the ledger response; missing evidence returns STOP rather than a guess. ' +
-      'The R5 threshold and counterparty allow-list are gateway policy; the narrative is a template. This is not a substitute for <span class="mono">vledger compliance-report</span> or an auditor\'s review.';
+      'The R5 threshold, counterparty allow-list and correction method (always new_entry, so R4 cannot fire) are gateway policy; the narrative is a template. This is not a substitute for <span class="mono">vledger compliance-report</span> or an auditor\'s review.';
   } else {
     b.classList.remove('live');
     const note = LIVE.user
@@ -2055,6 +2132,11 @@ async function liveFetch() {
   if (!r.found) { liveMsg('live-msg', 'No entry with sequence ' + seq + '.', true); return; }
   liveMsg('live-msg', 'Loaded entry ' + seq + '.');
   clearLiveLocks();
+  // The gateway fills the correction method from the append-only design, not
+  // from a ledger fact; label it as gateway policy so the trace is honest.
+  if (r.fields.correction) {
+    r.fields.correction.source = 'gateway policy (append-only ledger)';
+  }
   LIVE.fromLedger = true; LIVE.last = r;
   document.getElementById('f_sequence').value = seq;
   document.getElementById('f_sequence').disabled = true;
