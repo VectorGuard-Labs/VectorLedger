@@ -4,7 +4,7 @@
 
 VectorLedger is a purpose-built, append-only financial ledger written entirely in Rust. Every journal entry is linked by a tamper-evident BLAKE3 hash chain, every page of data is encrypted at rest with AES-256-GCM, and every query result can carry a cryptographic Merkle proof proving the returned data has not been modified since it was written. Historical tampering is **cryptographically detectable** — any modification to a past record invalidates every hash in the chain from that point forward.
 
-Built by [VectorGuard Labs](https://vectorguardlabs.com) · **Version 2.5.0** · License: BUSL-1.1
+Built by [VectorGuard Labs](https://vectorguardlabs.com) · **Version 2.5.5** · License: BUSL-1.1
 
 ---
 
@@ -180,16 +180,16 @@ irm https://raw.githubusercontent.com/VectorGuard-Labs/VectorLedger/main/install
 
 ### Option 2 — Download a release binary
 
-Pre-built binaries for v2.5.0 are available on the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v2.5.0):
+Pre-built binaries for v2.5.5 are available on the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v2.5.5):
 
 | Platform | Filename | wget |
 |---|---|---|
-| Linux x86_64 (glibc) | `vledger-v2.5.0-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.0/vledger-v2.5.0-linux-x86_64.tar.gz` |
-| Linux x86_64 **musl** (fully static) | `vledger-v2.5.0-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.0/vledger-v2.5.0-linux-x86_64-musl.tar.gz` |
-| Linux ARM64 (glibc) | `vledger-v2.5.0-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.0/vledger-v2.5.0-linux-aarch64.tar.gz` |
-| Linux ARM64 **musl** (fully static) | `vledger-v2.5.0-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.0/vledger-v2.5.0-linux-aarch64-musl.tar.gz` |
-| macOS x86_64 | `vledger-v2.5.0-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.0/vledger-v2.5.0-macos-x86_64.tar.gz` |
-| macOS ARM64 (Apple Silicon) | `vledger-v2.5.0-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.0/vledger-v2.5.0-macos-aarch64.tar.gz` |
+| Linux x86_64 (glibc) | `vledger-v2.5.5-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.5/vledger-v2.5.5-linux-x86_64.tar.gz` |
+| Linux x86_64 **musl** (fully static) | `vledger-v2.5.5-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.5/vledger-v2.5.5-linux-x86_64-musl.tar.gz` |
+| Linux ARM64 (glibc) | `vledger-v2.5.5-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.5/vledger-v2.5.5-linux-aarch64.tar.gz` |
+| Linux ARM64 **musl** (fully static) | `vledger-v2.5.5-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.5/vledger-v2.5.5-linux-aarch64-musl.tar.gz` |
+| macOS x86_64 | `vledger-v2.5.5-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.5/vledger-v2.5.5-macos-x86_64.tar.gz` |
+| macOS ARM64 (Apple Silicon) | `vledger-v2.5.5-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.5/vledger-v2.5.5-macos-aarch64.tar.gz` |
 
 > **musl builds** (`*-musl`) are fully statically linked — no glibc dependency. Use them for Alpine Linux, distroless containers, or any system with an older or non-standard libc.
 
@@ -197,13 +197,13 @@ Each release is accompanied by a checksums file and a CycloneDX SBOM. Verify bef
 
 ```bash
 # Linux — checks the archives you downloaded; the others are skipped
-sha256sum -c --ignore-missing vledger-v2.5.0-checksums.txt
+sha256sum -c --ignore-missing vledger-v2.5.5-checksums.txt
 
 # macOS
-shasum -a 256 -c --ignore-missing vledger-v2.5.0-checksums.txt
+shasum -a 256 -c --ignore-missing vledger-v2.5.5-checksums.txt
 ```
 
-Each line must end in `OK`. Download the checksums file from the release page over HTTPS. v2.5.0 is published with SHA-256 checksums and a CycloneDX SBOM; it has no cosign signatures, so there are no `.sig` files to verify.
+Each line must end in `OK`. Download the checksums file from the release page over HTTPS. v2.5.5 is published with SHA-256 checksums and a CycloneDX SBOM; it has no cosign signatures, so there are no `.sig` files to verify.
 
 ### Option 3 — Build from source
 
@@ -650,7 +650,7 @@ See [OPERATIONS.md § Local AI Agent (Ollama)](OPERATIONS.md#local-ai-agent-olla
 
 ```bash
 curl http://127.0.0.1:3000/health
-# {"ok":true,"service":"vledger-mcp","version":"2.5.0","tools":24,
+# {"ok":true,"service":"vledger-mcp","version":"2.5.5","tools":24,
 #  "agent_queries_used":3,"agent_query_counter_verified":true,"agent_queries_limit":100,
 #  "agent_queries_remaining":97,"active_sessions":1,"session_timeout_secs":1800,
 #  "session_max_age_secs":7200}
@@ -924,7 +924,7 @@ vledger-bench \
 
 ## Changelog
 
-### Unreleased
+### v2.5.5
 
 - **Checkpoints are hourly by default:** `vledger-checkpoint.timer` now runs every hour (`OnCalendar=hourly`, up to 5 minutes of jitter) instead of daily, so at most about an hour of entries is ever unanchored. Change it with `systemctl edit vledger-checkpoint.timer`.
 
