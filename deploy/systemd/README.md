@@ -31,12 +31,26 @@ sudo systemctl enable --now vledger-license-sync.timer
 The data directory must already exist and be writable by `vledger`. Initialize
 it with `vledger init` before starting the units.
 
-## Daily signed checkpoints
+<a id="daily-signed-checkpoints"></a>
 
-`vledger-checkpoint.timer` signs a checkpoint every day through the running
+## Hourly signed checkpoints
+
+`vledger-checkpoint.timer` signs a checkpoint every hour through the running
 server and hands the file to `/etc/vledger/ship-checkpoint`, which copies it
 off this machine. A checkpoint kept only on the server proves nothing against
 someone who can rewrite the server; the shipped copies are the anchor.
+
+Hourly is the default because anything posted since the last shipped
+checkpoint is not yet anchored: recent entries are the cheapest to rewrite. Each
+checkpoint is a few hundred bytes (about 8,760 files and a few MB a year). To
+change the cadence:
+
+```bash
+sudo systemctl edit vledger-checkpoint.timer
+# [Timer]
+# OnCalendar=
+# OnCalendar=daily          # or *:0/15 for every 15 minutes
+```
 
 ```bash
 # 1. An auditor account for the timer to log in as, and its password file.

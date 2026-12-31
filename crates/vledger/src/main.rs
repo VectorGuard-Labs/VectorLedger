@@ -1503,7 +1503,7 @@ async fn cmd_init(
     }
     println!("\n  Master key source stored in: keys/key_source.json");
     println!("  Full signing public key: {pubkey_hex}");
-    println!("\n  Next: set up checkpoint shipping. A daily signed checkpoint, stored outside");
+    println!("\n  Next: set up checkpoint shipping. An hourly signed checkpoint, stored outside");
     println!("  this system, is what proves later that the ledger's history was not rewritten.");
     println!("  Record the public key above with your auditor, then install the");
     println!("  vledger-checkpoint timer (deploy/systemd/README.md) or run");

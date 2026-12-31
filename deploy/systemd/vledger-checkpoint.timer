@@ -1,10 +1,13 @@
 [Unit]
-Description=Daily signed VectorLedger checkpoint
+Description=Hourly signed VectorLedger checkpoint
 Documentation=file:///opt/vledger/OPERATIONS.md
 
 [Timer]
-OnCalendar=daily
-RandomizedDelaySec=15m
+# Hourly keeps the window an insider could rewrite without detection to about
+# an hour. Each checkpoint is a few hundred bytes. For a different cadence,
+# `systemctl edit vledger-checkpoint.timer` and set OnCalendar (e.g. daily).
+OnCalendar=hourly
+RandomizedDelaySec=5m
 Persistent=true
 Unit=vledger-checkpoint.service
 

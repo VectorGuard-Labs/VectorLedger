@@ -2,7 +2,7 @@
 # /etc/vledger/ship-checkpoint — copy a signed checkpoint off this machine.
 #
 # vledger-checkpoint.service runs this with the checkpoint file as $1 after
-# each daily checkpoint. Exit non-zero if the copy fails: the unit then fails
+# each hourly checkpoint. Exit non-zero if the copy fails: the unit then fails
 # and the missed checkpoint shows up in `systemctl --failed`.
 #
 # The destination must be somewhere the ledger's operators cannot rewrite:

@@ -933,7 +933,7 @@ vledger verify-audit-package --file entry-786295-proof.json
 
 Sign a checkpoint of the ledger, or check the ledger against one. A checkpoint records the newest entry's sequence and chain hash, signed with the database key (`keys/db_signing_key.hex`). Each chain hash commits to every earlier entry, so a checkpoint kept **outside this system** (with the auditor, in a ticket, in an object-lock bucket) lets anyone later confirm that the ledger only appended entries since, and that nothing before it was rewritten.
 
-When `vledger start` holds this data directory (it is then reached on `127.0.0.1:5433`), or when `--server` is given, both commands ask the server to do the work, logged in as an **unrestricted admin or auditor**, so no downtime is needed. Otherwise they open the data directory directly. Either way the server also keeps a copy in `<data_dir>/checkpoints/checkpoint-<sequence>.json`, which agents use through `stored_checkpoint`. For a daily, shipped checkpoint, install the systemd timer: [deploy/systemd/README.md](deploy/systemd/README.md#daily-signed-checkpoints).
+When `vledger start` holds this data directory (it is then reached on `127.0.0.1:5433`), or when `--server` is given, both commands ask the server to do the work, logged in as an **unrestricted admin or auditor**, so no downtime is needed. Otherwise they open the data directory directly. Either way the server also keeps a copy in `<data_dir>/checkpoints/checkpoint-<sequence>.json`, which agents use through `stored_checkpoint`. For hourly, shipped checkpoints, install the systemd timer: [deploy/systemd/README.md](deploy/systemd/README.md#hourly-signed-checkpoints).
 
 ```bash
 vledger --data-dir /var/lib/vledger/data checkpoint create --output checkpoint-2026-12-31.json
@@ -2245,7 +2245,7 @@ Run through this entire checklist before going to production:
 
 **Tamper evidence (checkpoints):**
 - [ ] Record the signing public key from `vledger init` with your auditor, kept apart from the checkpoints
-- [ ] Install `vledger-checkpoint.timer` with a configured `/etc/vledger/ship-checkpoint` ([deploy/systemd/README.md](deploy/systemd/README.md#daily-signed-checkpoints)), or schedule `vledger checkpoint create` and copy each file off the machine
+- [ ] Install `vledger-checkpoint.timer` with a configured `/etc/vledger/ship-checkpoint` ([deploy/systemd/README.md](deploy/systemd/README.md#hourly-signed-checkpoints); hourly by default), or schedule `vledger checkpoint create` and copy each file off the machine
 - [ ] Ship to a destination the ledger's operators cannot rewrite (object-lock bucket, auditor inbox, another team's host)
 - [ ] `systemctl start vledger-checkpoint.service` succeeds and the file arrives at the destination
 - [ ] `vledger checkpoint verify --file <shipped copy> --trusted-pubkey <hex>` passes

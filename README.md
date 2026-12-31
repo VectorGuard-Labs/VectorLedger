@@ -924,6 +924,10 @@ vledger-bench \
 
 ## Changelog
 
+### Unreleased
+
+- **Checkpoints are hourly by default:** `vledger-checkpoint.timer` now runs every hour (`OnCalendar=hourly`, up to 5 minutes of jitter) instead of daily, so at most about an hour of entries is ever unanchored. Change it with `systemctl edit vledger-checkpoint.timer`.
+
 ### v2.5.0
 
 - **`vledger checkpoint` works while the server runs:** when `vledger start` holds the data directory, `create` and `verify` ask it to do the work over TLS (log in as an unrestricted admin or auditor), so checkpoints need no downtime. `--server` targets another address; `--password-file` supports unattended runs. The server is used only when this data directory is in use or `--server` is given, never just because something listens on the default port.
