@@ -13,6 +13,7 @@ pub mod config;
 pub mod error;
 pub mod evidence;
 pub mod handler;
+pub mod investigation;
 pub mod metrics;
 pub mod protocol;
 pub mod tls;

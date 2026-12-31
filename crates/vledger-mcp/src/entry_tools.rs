@@ -238,10 +238,15 @@ pub(crate) fn render_entry_status(sequence: u64, table: &Table) -> Value {
             text.push_str(&format!("{label}: {value}\n"));
         }
     }
-    text.push_str(&format!(
-        "Approved by: {}\n",
-        field("approved_by").unwrap_or("none recorded")
-    ));
+    match field("approved_by") {
+        Some(approvers) => text.push_str(&format!(
+            "Approved by: {approvers} (from the entry's approved_by field)\n"
+        )),
+        None => text.push_str(
+            "Approved by: none recorded. The entry's approved_by field is empty, which means \
+             it was posted directly rather than through the approval workflow.\n",
+        ),
+    }
     if let Some(original) = field("reverses_entry_id") {
         text.push_str(&format!("This entry reverses: {original}\n"));
     }
@@ -269,4 +274,38 @@ fn status_meaning(status: &str) -> &'static str {
 
 fn tool_error(text: String) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": true })
+}
+
+/// Build the `verify_chain` tool response from the `VERIFY_CHAIN` result
+/// text, stating which operation ran and what its result does and does not
+/// establish.
+pub(crate) fn render_verify_chain(range: Option<(u64, u64)>, result_text: &str) -> Value {
+    let failed = result_text.contains("INTEGRITY FAILURE") || !result_text.contains("OK");
+    let status = if failed {
+        "EXCEPTION — chain verification did not pass"
+    } else {
+        "VERIFIED — every entry checked recomputes to its stored hashes and links to its \
+         predecessor"
+    };
+    let operation = match range {
+        Some((from, to)) => format!(
+            "VERIFY_CHAIN({from}, {to}): recomputed the content hash and chain link of each \
+             entry from #{from} to #{to}."
+        ),
+        None => "VERIFY_CHAIN(): recomputed the content hash and chain link of every entry, \
+                 from the first to the newest."
+            .to_string(),
+    };
+    let text = format!(
+        "Status: {status}\n\
+         Operation: {operation} entries_verified is the number of entries checked.\n\
+         chain_tip is the chain hash of the newest entry checked. It is not a Merkle root.\n\n\
+         {result_text}\n\n\
+         What this establishes: the stored entries have not been altered since they were \
+         chained. What it does not establish: that the transactions were legitimate, or \
+         that the whole chain was not rewritten by someone with write access to the data \
+         directory. For that, compare chain_tip with a value recorded outside this system \
+         (for example an earlier audit package or a replica).\n"
+    );
+    json!({ "content": [{ "type": "text", "text": text }], "isError": failed })
 }

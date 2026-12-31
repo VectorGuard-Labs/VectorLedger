@@ -4,7 +4,7 @@
 
 VectorLedger is a purpose-built, append-only financial ledger written entirely in Rust. Every journal entry is linked by a tamper-evident BLAKE3 hash chain, every page of data is encrypted at rest with AES-256-GCM, and every query result can carry a cryptographic Merkle proof proving the returned data has not been modified since it was written. Historical tampering is **cryptographically detectable** — any modification to a past record invalidates every hash in the chain from that point forward.
 
-Built by [VectorGuard Labs](https://vectorguardlabs.com) · **Version 2.4.0** · License: BUSL-1.1
+Built by [VectorGuard Labs](https://vectorguardlabs.com) · **Version 2.4.5** · License: BUSL-1.1
 
 ---
 
@@ -87,10 +87,10 @@ VectorLedger makes tampering **cryptographically detectable**:
 ### Developer Experience
 
 - **PostgreSQL wire protocol** compatibility (port 5432) — connect with psql, DBeaver, any PG driver
-- **MCP server** — local AI models (Ollama: `qwen3.5:9b`, `granite4.2:8b`, `gemma4:e4b`, `gpt-oss:20b`) can query and write to the ledger directly; no client data is sent to frontier-model providers
+- **MCP server** — local AI models (Ollama: `qwen3.5:9b`, `granite4.2:8b`, `gemma4:e4b`, `gpt-oss:20b`, `deepseek-r1:7b`, `gemma4:e4b-8k`, `gpt-oss:20b-8k`, `qwen3.5-16k:latest`) can query and write to the ledger directly; no client data is sent to frontier-model providers
 - **Natural-language queries** via `vledger sql --ask`, translated by a local Ollama model
 - **Client SDKs** for Go, Python, and TypeScript
-- **21 MCP tools** including 5 financial reasoning tools; agents prepare entries, people approve them
+- **24 MCP tools** including 5 financial reasoning tools; agents prepare entries, people approve them
 - **Ledger-backed browser investigation UI** — `index.html` is served by `gateway/server.mjs`, a dependency-free Node 18+ read-only gateway. Entry data, hashes, chain linkage, Merkle results, amount, lifecycle/reversal state, and account policy come from the ledger; ledger-derived fields are locked and missing evidence returns STOP
 
 ---
@@ -140,7 +140,7 @@ An optional **browser investigation gateway** (`gateway/server.mjs`, Node 18+) s
 | `vledger-sql` | SQL parser, planner, executor |
 | `vledger-server` | TLS 1.3 server, RBAC, sessions, rate limiting |
 | `vledger-pgwire` | PostgreSQL wire protocol v3 compatibility |
-| `vledger-mcp` | Model Context Protocol server, 21 tools |
+| `vledger-mcp` | Model Context Protocol server, 24 tools |
 | `vledger-hsm` | HSM integration (PyHSM, AWS CloudHSM, Azure HSM) |
 | `vledger-secrets` | Secrets manager backends (Vault, KMS, env, file) |
 | `vledger-audit` | WORM audit log with independent hash chain |
@@ -180,16 +180,16 @@ irm https://raw.githubusercontent.com/VectorGuard-Labs/VectorLedger/main/install
 
 ### Option 2 — Download a release binary
 
-Pre-built binaries for v2.4.0 are available on the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v2.4.0):
+Pre-built binaries for v2.4.5 are available on the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v2.4.5):
 
 | Platform | Filename | wget |
 |---|---|---|
-| Linux x86_64 (glibc) | `vledger-v2.4.0-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.0/vledger-v2.4.0-linux-x86_64.tar.gz` |
-| Linux x86_64 **musl** (fully static) | `vledger-v2.4.0-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.0/vledger-v2.4.0-linux-x86_64-musl.tar.gz` |
-| Linux ARM64 (glibc) | `vledger-v2.4.0-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.0/vledger-v2.4.0-linux-aarch64.tar.gz` |
-| Linux ARM64 **musl** (fully static) | `vledger-v2.4.0-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.0/vledger-v2.4.0-linux-aarch64-musl.tar.gz` |
-| macOS x86_64 | `vledger-v2.4.0-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.0/vledger-v2.4.0-macos-x86_64.tar.gz` |
-| macOS ARM64 (Apple Silicon) | `vledger-v2.4.0-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.0/vledger-v2.4.0-macos-aarch64.tar.gz` |
+| Linux x86_64 (glibc) | `vledger-v2.4.5-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.5/vledger-v2.4.5-linux-x86_64.tar.gz` |
+| Linux x86_64 **musl** (fully static) | `vledger-v2.4.5-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.5/vledger-v2.4.5-linux-x86_64-musl.tar.gz` |
+| Linux ARM64 (glibc) | `vledger-v2.4.5-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.5/vledger-v2.4.5-linux-aarch64.tar.gz` |
+| Linux ARM64 **musl** (fully static) | `vledger-v2.4.5-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.5/vledger-v2.4.5-linux-aarch64-musl.tar.gz` |
+| macOS x86_64 | `vledger-v2.4.5-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.5/vledger-v2.4.5-macos-x86_64.tar.gz` |
+| macOS ARM64 (Apple Silicon) | `vledger-v2.4.5-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.5/vledger-v2.4.5-macos-aarch64.tar.gz` |
 
 > **musl builds** (`*-musl`) are fully statically linked — no glibc dependency. Use them for Alpine Linux, distroless containers, or any system with an older or non-standard libc.
 
@@ -197,13 +197,13 @@ Each release is accompanied by a checksums file and a CycloneDX SBOM. Verify bef
 
 ```bash
 # Linux — checks the archives you downloaded; the others are skipped
-sha256sum -c --ignore-missing vledger-v2.4.0-checksums.txt
+sha256sum -c --ignore-missing vledger-v2.4.5-checksums.txt
 
 # macOS
-shasum -a 256 -c --ignore-missing vledger-v2.4.0-checksums.txt
+shasum -a 256 -c --ignore-missing vledger-v2.4.5-checksums.txt
 ```
 
-Each line must end in `OK`. Download the checksums file from the release page over HTTPS. v2.4.0 is published with SHA-256 checksums and a CycloneDX SBOM; it has no cosign signatures, so there are no `.sig` files to verify.
+Each line must end in `OK`. Download the checksums file from the release page over HTTPS. v2.4.5 is published with SHA-256 checksums and a CycloneDX SBOM; it has no cosign signatures, so there are no `.sig` files to verify.
 
 ### Option 3 — Build from source
 
@@ -632,7 +632,8 @@ All SQL from MCP tools is read-only, and so is SQL generated by `vledger sql --a
 ### Local AI Agent (Ollama)
 
 `mcp-ollama.py` connects a local Ollama model to the MCP server. Only these models are accepted:
-`qwen3.5:9b` (default), `granite4.2:8b`, `gemma4:e4b`, `gpt-oss:20b`. The Ollama URL must be a
+`qwen3.5:9b` (default), `granite4.2:8b`, `gemma4:e4b`, `gpt-oss:20b`, `deepseek-r1:7b`,
+`gemma4:e4b-8k`, `gpt-oss:20b-8k`, `qwen3.5-16k:latest`. The Ollama URL must be a
 loopback address. Standard library only — nothing to install.
 
 The script logs in as you: it reads `VLEDGER_CLI_USER` / `VLEDGER_CLI_PASSWORD` or prompts, and only connects to an MCP server on this machine.
@@ -649,13 +650,13 @@ See [OPERATIONS.md § Local AI Agent (Ollama)](OPERATIONS.md#local-ai-agent-olla
 
 ```bash
 curl http://127.0.0.1:3000/health
-# {"ok":true,"service":"vledger-mcp","version":"2.4.0","tools":21,
+# {"ok":true,"service":"vledger-mcp","version":"2.4.5","tools":24,
 #  "agent_queries_used":3,"agent_query_counter_verified":true,"agent_queries_limit":100,
 #  "agent_queries_remaining":97,"active_sessions":1,"session_timeout_secs":1800,
 #  "session_max_age_secs":7200}
 ```
 
-### All 21 MCP Tools
+### All 24 MCP Tools
 
 | Tool | Category | Description |
 |---|---|---|
@@ -665,15 +666,18 @@ curl http://127.0.0.1:3000/health
 | `get_balance` | Query | Current balance of any account |
 | `list_accounts` | Query | All accounts with balances (optional domain/currency filter, default limit 500) |
 | `query_ledger_lines` | Query | Individual debit/credit lines |
-| `verify_chain` | Integrity | Verify the BLAKE3 hash chain |
+| `verify_chain` | Integrity | Verify the BLAKE3 hash chain; reports a `Status:` line, entries checked, and `chain_tip` (the newest entry's chain hash, not a Merkle root) |
 | `merkle_root` | Integrity | BLAKE3 Merkle commitment over a sequence range |
 | `verify_entry` | Integrity | Recompute one entry's content and chain hashes and check its link to the previous entry |
 | `get_entry_status` | Integrity | One entry's lifecycle status (Posted, Reversed, Reversal, Pending, Settled, Failed), approver, and reversal links |
-| `get_inclusion_proof` | Integrity | Merkle inclusion proof that an entry belongs to a sequence range, verifiable offline against the `merkle_root` result |
-| `explain_balance` | Reasoning | Why is an account at its current balance? Chains metadata → debits → credits → narrative |
-| `reconcile_account` | Reasoning | Does stored balance match sum(posted lines)? Returns BALANCED or exact discrepancy |
+| `get_inclusion_proof` | Integrity | Merkle inclusion proof that an entry belongs to a sequence range, with the exact BLAKE3 leaf and node rules, verifiable offline against the `merkle_root` result |
+| `investigate_entry` | Integrity | Evidence engine: gathers and cross-checks everything about one entry and returns findings labelled VERIFIED / EXCEPTION / UNVERIFIED / INFORMATIONAL with their source |
+| `create_checkpoint` | Integrity | Signs a checkpoint (newest sequence and chain hash) to keep outside the system |
+| `verify_checkpoint` | Integrity | Checks that the ledger still extends a checkpoint |
+| `explain_balance` | Reasoning | Why is an account at its current balance? Totals from the full journal, the reconciliation result, and the most recent lines |
+| `reconcile_account` | Reasoning | Recomputes the balance from every journal entry with the same rules as `vledger reconcile`; reports `Status: VERIFIED` or `EXCEPTION` with the exact difference |
 | `find_policy_violations` | Reasoning | Large transactions, pending-too-long, missing external refs, failed entries |
-| `summarize_period` | Reasoning | Natural-language summary: counts by status, volume, Merkle commitment, chain integrity |
+| `summarize_period` | Reasoning | One domain over a date range: counts by status, debit volume per currency, Merkle commitment, chain integrity |
 | `audit_report` | Reasoning | Full cryptographic audit evidence report for a period |
 | `run_compliance_check` | Compliance | Evaluate SOC 2 or PCI-DSS controls with PASS/FAIL/WARN evidence per control (admin/auditor role, `compliance_report` license feature) |
 | `query_audit_log` | Compliance | Recent audit log events with a check of the audit log's own hash chain (admin/auditor role) |
@@ -681,7 +685,7 @@ curl http://127.0.0.1:3000/health
 | `propose_correction` | Correction | Show reversal+correction plan (writes nothing) |
 | `request_correction` | Correction | Queue a reversal + corrected entry, built from the ledger's record, for human approval |
 
-**Execution modes:** all 21 tools work the same way in both modes.
+**Execution modes:** all 24 tools work the same way in both modes.
 
 - **Network mode (recommended for production):** `vledger mcp --server 127.0.0.1:5433` (or auto-detected when `vledger start` is running). The MCP server never opens the data directory; every tool, including `get_inclusion_proof`, `run_compliance_check`, and `query_audit_log`, is executed by the ledger server against its own ledger, audit log, license, and compliance evidence, as the logged-in user. The ledger server stays the single authority over ledger state, transactions, access control, verification, audit history, and compliance.
 - **Direct mode:** `vledger mcp` with no server running, or the standalone `vledger-mcp` binary. The MCP process opens the data directory itself and calls the same server-side code, so results and access rules are identical. Use it for single-user or offline work.
@@ -716,7 +720,7 @@ vledger sql --ask "compute the Merkle root over entries 100000 to 200000"
 
 | Flag | Default | Allowed values |
 |---|---|---|
-| `--model` | `qwen3.5:9b` | `qwen3.5:9b`, `granite4.2:8b`, `gemma4:e4b`, `gpt-oss:20b` |
+| `--model` | `qwen3.5:9b` | `qwen3.5:9b`, `granite4.2:8b`, `gemma4:e4b`, `gpt-oss:20b`, `deepseek-r1:7b`, `gemma4:e4b-8k`, `gpt-oss:20b-8k`, `qwen3.5-16k:latest` |
 
 The generated SQL is printed to stderr as `→ SQL: ...` before execution. Only the question text and the static schema context are sent to the local model; no ledger data, credentials, or key material are included.
 
@@ -919,6 +923,19 @@ vledger-bench \
 ---
 
 ## Changelog
+
+### v2.4.5
+
+- **Fixed — `reconcile_account` reported false discrepancies:** it summed `ledger_lines` with `WHERE account_id = … AND dr_cr = …`, which the SQL engine rejects, and turned the error into a computed balance of 0. Every account with a balance showed a discrepancy. It now asks the ledger to recompute the account from every journal entry with the same rules as `vledger reconcile`. Direct and network mode share one implementation (new `reconcile_account` evidence command on the TLS protocol), it follows the caller's tenant scope, and a failed scan is reported as an error instead of a zero balance.
+- **Fixed — `explain_balance` showed no activity:** it used the same rejected queries, so its debit and credit totals were 0. It now reports totals from the full journal, the reconciliation result, and the account's most recent lines (`limit`, default 20, max 100).
+- **Fixed — `summarize_period`, `audit_report`, and `find_policy_violations` reported a false all-clear:** their SQL used `AND`, comparison operators, or filters the SQL engine does not support, and each failed query was shown as zero or "none found". A period with posted entries showed 0 entries and 0 volume, and entries without an external reference were reported as "all posted entries have a reference". All three now run on the ledger from one scan of every entry (new `period_summary` and `policy_scan` evidence commands), follow the caller's tenant scope, and report failures as errors. Changes in results: debit volume is reported per currency instead of one sum across currencies; the pending check flags only entries posted more than `pending_days_threshold` days ago, as documented; each policy reports its full total, not just the first 50 matches.
+- **Fixed — MCP amount formatting:** amounts used a comma as the decimal point in direct mode (`USD 10000,00`), and amounts between −1.00 and 0 lost their minus sign in both modes. All tools now print `USD -5,969,203.13`.
+- **Evidence rules for agents:** the MCP system prompt tells agents to label every finding VERIFIED, EXCEPTION, UNVERIFIED, or INFORMATIONAL, to copy hashes and balances only from tool results, to treat accounting judgements as interpretation, and not to guess at causes. It adds a fixed evidence sequence for auditing one entry, so each tool is called once.
+- **Clearer tool results:** `verify_chain`, `get_inclusion_proof`, and `reconcile_account` start with `Status: VERIFIED` or `Status: EXCEPTION`. `verify_chain` names the operation that ran, says `chain_tip` is the newest entry's chain hash (not a Merkle root), and states what a passing check does and does not establish. `get_inclusion_proof` gives the exact verification rule: BLAKE3, leaf = BLAKE3(0x00 ‖ content_hash), node = BLAKE3(0x01 ‖ left ‖ right), sibling order per step, odd nodes paired with themselves. `get_entry_status` says an empty `approved_by` means the entry was posted directly, not through the approval workflow.
+- **Balance signs corrected in agent guidance:** balances are reported in each account's normal direction, so positive is normal for every account type. The prompt and `get_balance` previously said a negative Liability/Equity/Income balance was normal. A negative Asset or Expense balance is now described as an allowed overdraft, not an error.
+- **Audit evidence engine (`investigate_entry`):** the server gathers everything about one entry, cross-checks the pieces (hashes recomputed, link to the previous entry, debits equal credits per currency, every account on the entry reconciled, the Merkle inclusion proof re-verified independently from the entry's own content hash, hash chain over the surrounding range and optionally the whole ledger, and an optional checkpoint), and returns findings labelled VERIFIED, EXCEPTION, UNVERIFIED, or INFORMATIONAL with the check that produced each. Agents report those findings instead of deciding whether checks passed. The agent prompt now routes single-entry audits to this tool.
+- **Signed checkpoints (`vledger checkpoint create` / `verify`, `create_checkpoint` / `verify_checkpoint` tools):** a checkpoint is the newest sequence and its chain hash, signed with the database key. Kept outside the system, it lets anyone later confirm the ledger still extends that exact history. `verify` checks the signature, an optional trusted public key, the chain hash at the checkpoint's sequence, and the chain up to it. MCP now has 24 tools.
+- **More local models:** `mcp-ollama.py` and `vledger sql --ask` also accept `deepseek-r1:7b`, `gemma4:e4b-8k`, `gpt-oss:20b-8k`, and `qwen3.5-16k:latest`.
 
 ### v2.4.0
 

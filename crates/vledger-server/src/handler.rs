@@ -52,6 +52,7 @@ use crate::approvals::{Actor, ApprovalService, CorrectionRequest};
 use crate::auth::{check_plan_privilege, Session, UserStore};
 use crate::config::ServerConfig;
 use crate::evidence;
+use crate::investigation;
 use crate::protocol::{AdminCommand, ApprovalCommand, EvidenceCommand, Request, Response};
 use vledger_foureyes::{AgentContext, ApprovalRecord, ApprovalStatus, RequestKind, Submission};
 use vledger_ledger::LedgerError;
@@ -659,6 +660,39 @@ async fn execute_evidence(
             let guard = shared.ledger.read().await;
             evidence::inclusion_proof(&guard, &actor.scope, sequence, from_seq, to_seq)
                 .and_then(|proof| Ok(serde_json::to_value(proof)?))
+        }
+        EvidenceCommand::ReconcileAccount { account, recent } => {
+            let guard = shared.ledger.read().await;
+            evidence::reconcile_account(&guard, &actor.scope, &account, recent)
+                .and_then(|report| Ok(serde_json::to_value(report)?))
+        }
+        EvidenceCommand::PeriodSummary { query } => {
+            let guard = shared.ledger.read().await;
+            evidence::period_summary(&guard, &actor.scope, &query)
+                .and_then(|summary| Ok(serde_json::to_value(summary)?))
+        }
+        EvidenceCommand::PolicyScan { query } => {
+            let guard = shared.ledger.read().await;
+            evidence::policy_scan(&guard, &actor.scope, &query, chrono::Utc::now())
+                .and_then(|scan| Ok(serde_json::to_value(scan)?))
+        }
+        EvidenceCommand::InvestigateEntry { query } => {
+            let guard = shared.ledger.read().await;
+            investigation::investigate_entry(&guard, &actor, &query)
+                .and_then(|report| Ok(serde_json::to_value(report)?))
+        }
+        EvidenceCommand::CreateCheckpoint => {
+            let guard = shared.ledger.read().await;
+            investigation::create_checkpoint(&guard, &actor)
+                .and_then(|checkpoint| Ok(serde_json::to_value(checkpoint)?))
+        }
+        EvidenceCommand::VerifyCheckpoint {
+            checkpoint,
+            trusted_pubkey,
+        } => {
+            let guard = shared.ledger.read().await;
+            investigation::verify_checkpoint(&guard, &actor, &checkpoint, trusted_pubkey.as_deref())
+                .and_then(|result| Ok(serde_json::to_value(result)?))
         }
         EvidenceCommand::ComplianceCheck { standard, from, to } => {
             run_on_data_dir(shared, move |dir| {

@@ -40,6 +40,7 @@
 pub mod counter;
 mod entry_tools;
 mod evidence_tools;
+mod money;
 pub mod network;
 mod requests;
 pub mod session;
@@ -229,6 +230,9 @@ one approver; large amounts and four-eyes accounts need two.
 - merkle_root         — Compute a BLAKE3 Merkle commitment over a sequence range
 - verify_entry        — Verify one entry's hashes and its link to the previous entry
 - get_inclusion_proof — Merkle inclusion proof for one entry within a sequence range
+- investigate_entry   — Evidence engine: cross-checked, labelled findings for one entry
+- create_checkpoint   — Signed checkpoint of the ledger's state, to keep off-system
+- verify_checkpoint   — Does the ledger still extend a checkpoint?
 
 ### Entry lifecycle
 - get_entry_status    — Effective status, approval, and reversal links for one entry
@@ -239,7 +243,7 @@ one approver; large amounts and four-eyes accounts need two.
 
 ### Financial reasoning tools (use these for complex questions)
 - explain_balance      — Why is an account at its current balance?
-- reconcile_account    — Does the balance match the sum of posted lines?
+- reconcile_account    — Recompute an account's balance from the journal and compare
 - find_policy_violations — Transactions that break financial rules
 - summarize_period     — Natural-language summary of a date range
 - audit_report         — Cryptographic audit evidence report for a period
@@ -253,15 +257,25 @@ one approver; large amounts and four-eyes accounts need two.
 - When a user says "$50K" you mean 5000000 in tool calls
 
 ### Double-entry accounting
-- Every transaction has EXACTLY one Debit line and one Credit line
-- Debits and credits always balance (debit amount == credit amount)
+- Every entry has at least one Debit line and one Credit line
+- An entry's debits and credits always balance (total debits == total credits)
 - The ledger is APPEND-ONLY — you cannot edit or delete entries
 - Corrections require a reversal entry (flip debit/credit) then a correction entry
 
-### Account types and normal balance direction
-- Asset / Expense → increased by Debits, normal balance is positive (Debit)
-- Liability / Equity / Income → increased by Credits, normal balance may appear negative
+### Account types and balance signs
+Every balance is reported in the account's normal direction, so positive is normal
+for every account type:
+- Asset / Expense → increased by Debits; a positive balance is a debit balance
+- Liability / Equity / Income → increased by Credits; a positive balance is a credit balance
 - Suspense → temporary account; balance should be zero after reconciliation
+
+A negative balance means the account holds a balance on its opposite side:
+- Negative Asset / Expense → the account is overdrawn. Overdrafts are allowed (customer
+  accounts at banks and fintechs are routinely overdrawn). It is not an error, not a
+  reconciliation problem, and not evidence of a failed or unsettled entry.
+- Negative Liability / Equity / Income → a debit balance on a credit-normal account.
+Report the balance and its meaning. Never guess at the cause; if the user wants to know
+why, call explain_balance.
 
 ### Entry status meanings
 - 'Posted'    → committed, immutable, hash-chained
@@ -273,12 +287,17 @@ one approver; large amounts and four-eyes accounts need two.
 ### Cryptographic fields
 - content_hash → fingerprint of this entry's fields; tampering changes this
 - chain_hash   → links this entry to all prior entries; breaking any prior entry breaks this
-- merkle_root  → proves membership in a committed set; use for audit evidence
+- chain_tip    → the chain_hash of the newest entry checked by verify_chain. It is NOT a
+  Merkle root; never call it one.
+- merkle_root  → BLAKE3 commitment over a sequence range; proves membership in that set
+- Merkle hashes are combined by hashing their concatenation (BLAKE3 with 0x00/0x01 domain
+  prefixes), never by XOR. Never write ⊕ or "XOR" for a Merkle step. When you explain how to
+  verify a proof, repeat the verification rule get_inclusion_proof returns, word for word.
 
 ## How to answer financial questions
 
 "Why is X account lower than expected?"
-→ Call explain_balance('X'), then reconcile_account('X')
+→ Call explain_balance('X'); it already includes the reconciliation result
 
 "Summarize last month / Q3 / this week"
 → Call summarize_period with appropriate from/to dates
@@ -290,10 +309,21 @@ one approver; large amounts and four-eyes accounts need two.
 → Call audit_report with from='2026-09-01', to='2026-09-30'
 
 "Is the ledger intact / has it been tampered with?"
-→ Call verify_chain() — if result contains 'OK' the chain is intact
+→ Call verify_chain() — a "Status: VERIFIED" result means the chain is intact
 
 "Has entry #N been altered?" / "Is entry #N still valid?"
 → Call verify_entry(sequence=N), then get_entry_status(sequence=N)
+
+"Audit / investigate entry #N"
+→ Call investigate_entry(sequence=N) once (pass the user's checkpoint if they have one).
+  Report its findings grouped by status, keeping each finding's status and source exactly as
+  returned. Do not call the individual integrity or reconciliation tools to redo its checks.
+  Do not call a tool again with the same arguments; reuse the result you already have.
+
+"Can we prove the ledger was not rewritten?" / "Anchor the ledger"
+→ create_checkpoint() now and tell the user to store the JSON outside this system; later,
+  verify_checkpoint(checkpoint, trusted_pubkey). Without a checkpoint, say that nothing
+  outside the ledger confirms its history (UNVERIFIED).
 
 "Prove to the auditor that entry #N is in the committed set X–Y"
 → Call merkle_root(from_seq=X, to_seq=Y), then get_inclusion_proof(sequence=N, from_seq=X, to_seq=Y)
@@ -306,6 +336,29 @@ one approver; large amounts and four-eyes accounts need two.
 
 "What is the Merkle root / cryptographic commitment for entries X to Y?"
 → Call merkle_root(from_seq=X, to_seq=Y)
+
+## Evidence rules for audits, investigations, and reports
+
+VectorLedger's tools are the authority. You interpret their results; you never certify
+anything yourself.
+
+1. Label every finding with exactly one status:
+   - VERIFIED: a deterministic tool result says so (e.g. verify_entry VALID, a proof that
+     resolves, reconcile_account VERIFIED). Name the tool.
+   - EXCEPTION: a tool result reports a failure, discrepancy, or policy violation. Name the
+     tool and quote its result.
+   - UNVERIFIED: no tool result establishes it either way. Say what evidence is missing.
+   - INFORMATIONAL: your own interpretation or context (for example, whether an account
+     pairing is unusual for a description). Never present it as a finding of fact.
+2. Every hash, root, balance, and count in a report must be copied from a tool result in
+   this conversation. If you do not have it, say so; never fill it in.
+3. Tool results that begin with "Status:" state their own verdict. Use that verdict; do
+   not recompute or override it.
+4. Accounting judgements (whether a posting is correct, unusual, or a policy concern) are
+   INFORMATIONAL unless a tool such as find_policy_violations reports them. Note that an
+   unusual pairing can be legitimate and needs the business context to decide.
+5. Do not speculate about causes (unsettled entries, failed postings, reconciliation
+   problems) unless a tool result shows them.
 
 ## Behaviour rules
 
@@ -433,9 +486,11 @@ pub fn tool_list() -> Value {
             },
             {
                 "name": "get_balance",
-                "description": "Return the current running balance of a single account in minor units. \
-                                For Asset/Expense accounts a positive balance is normal. For \
-                                Liability/Equity/Income a negative (credit) balance is normal.",
+                "description": "Return the current running balance of a single account in minor units, \
+                                in the account's normal direction: positive is normal for every \
+                                account type. A negative Asset/Expense balance means the account \
+                                is overdrawn, which is allowed. A negative Liability/Equity/Income \
+                                balance is a debit balance.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -475,9 +530,11 @@ pub fn tool_list() -> Value {
             },
             {
                 "name": "verify_chain",
-                "description": "Verify the BLAKE3 cryptographic hash chain. Returns OK or BROKEN. \
-                                A broken chain means tampering has occurred. Call this after any \
-                                investigation or before producing an audit report.",
+                "description": "Verify the BLAKE3 cryptographic hash chain over every entry, or over \
+                                from_seq..to_seq. Returns a Status line (VERIFIED or EXCEPTION), \
+                                the number of entries checked, and chain_tip, the chain hash of the \
+                                newest entry checked (not a Merkle root). A broken chain means \
+                                tampering has occurred. Call it once per investigation.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -530,8 +587,10 @@ pub fn tool_list() -> Value {
             {
                 "name": "get_inclusion_proof",
                 "description": "Return a Merkle inclusion proof that an entry belongs to a sequence \
-                                range. The proof resolves to the root merkle_root returns for the same \
-                                range, so an auditor holding that root can verify it offline.",
+                                range, with the exact verification rule (hash function, leaf \
+                                encoding, sibling order). The proof resolves to the root \
+                                merkle_root returns for the same range, so an auditor holding that \
+                                root can verify it offline.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -540,6 +599,53 @@ pub fn tool_list() -> Value {
                         "to_seq":   { "type": "integer", "description": "Last sequence of the committed range (inclusive)." }
                     },
                     "required": ["sequence", "from_seq", "to_seq"]
+                }
+            },
+            {
+                "name": "investigate_entry",
+                "description": "Audit one entry with the ledger's evidence engine. The server \
+                                gathers and cross-checks everything about the entry (hashes, link \
+                                to the previous entry, double entry, reconciliation of every account \
+                                on it, an independently re-verified Merkle inclusion proof, hash \
+                                chain checks, and optionally a checkpoint) and returns findings \
+                                already labelled VERIFIED, EXCEPTION, UNVERIFIED, or INFORMATIONAL, \
+                                each with the check that produced it. Use this for any audit or \
+                                investigation of a single entry, instead of calling the individual \
+                                tools.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sequence":          { "type": "integer", "description": "Entry to investigate." },
+                        "proof_radius":      { "type": "integer", "description": "Entries on each side covered by the proof and range chain check (default 25)." },
+                        "verify_full_chain": { "type": "boolean", "description": "Also verify the whole ledger's hash chain; slower on large ledgers (default false)." },
+                        "checkpoint":        { "type": "object",  "description": "A checkpoint JSON object from create_checkpoint, to anchor the history (needs an unrestricted admin or auditor)." },
+                        "trusted_pubkey":    { "type": "string",  "description": "Hex public key the auditor trusts for the checkpoint." }
+                    },
+                    "required": ["sequence"]
+                }
+            },
+            {
+                "name": "create_checkpoint",
+                "description": "Sign a checkpoint of the ledger's current state (newest sequence and \
+                                its chain hash) with the database key. Give the returned JSON to the \
+                                user to store outside this system; verifying it later shows whether \
+                                the ledger still extends that history. Requires an unrestricted admin \
+                                or auditor. It does not change the ledger.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "verify_checkpoint",
+                "description": "Check that the ledger still extends a checkpoint from \
+                                create_checkpoint: the signature is valid, the ledger has the recorded \
+                                chain hash at that sequence, and the history up to it verifies. \
+                                Returns a Status line. Requires an unrestricted admin or auditor.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "checkpoint":     { "type": "object", "description": "The checkpoint JSON object." },
+                        "trusted_pubkey": { "type": "string", "description": "Hex public key the auditor trusts (recommended)." }
+                    },
+                    "required": ["checkpoint"]
                 }
             },
             {
@@ -581,25 +687,27 @@ pub fn tool_list() -> Value {
             // ── High-order financial reasoning tools ─────────────────────
             {
                 "name": "explain_balance",
-                "description": "Explain why an account is at its current balance by showing recent \
-                                debits and credits, the account type, normal balance direction, and a \
-                                narrative interpretation. Use this when a user asks 'why is X account \
-                                at Y?' or 'where did the money in X go?'",
+                "description": "Explain an account's balance: total debits and credits from every \
+                                journal entry, whether the balance reconciles, what a negative \
+                                balance means for the account type, and the most recent lines. \
+                                Use it when a user asks 'why is X account at Y?' or 'where did the \
+                                money in X go?'",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "account": { "type": "string",  "description": "Account code or UUID to explain." },
-                        "limit":   { "type": "integer", "description": "Number of recent lines to show per side (default 20)." }
+                        "limit":   { "type": "integer", "description": "Number of most recent lines to show (default 20, max 100)." }
                     },
                     "required": ["account"]
                 }
             },
             {
                 "name": "reconcile_account",
-                "description": "Verify that an account's running balance matches the mathematical sum \
-                                of all its posted debit and credit lines. Returns BALANCED or flags a \
-                                discrepancy with the exact difference. Use when investigating unexpected \
-                                balances or preparing for an audit.",
+                "description": "Recompute an account's balance from every journal entry, using the same \
+                                rules as `vledger reconcile`, and compare it with the running \
+                                balance. Returns a Status line (VERIFIED or EXCEPTION), total debits \
+                                and credits, both balances, and the difference. Call it once per \
+                                account.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -610,11 +718,13 @@ pub fn tool_list() -> Value {
             },
             {
                 "name": "find_policy_violations",
-                "description": "Scan the ledger for entries that violate configurable financial policies: \
-                                transactions above a large-amount threshold, entries still Pending too long, \
-                                Posted entries missing an external reference, and Failed entries. Returns a \
-                                categorised violation report. Use for compliance checks, fraud screening, \
-                                or answering questions like 'show me transactions that need review'.",
+                "description": "Check every entry in scope against configurable policies: a line above a \
+                                large-amount threshold, Pending entries posted more than N days ago, \
+                                Posted entries without an external reference, and Failed entries. \
+                                Returns a Status line (VERIFIED when nothing matches, EXCEPTION with \
+                                the count otherwise), the total per policy, and up to 50 entries each. \
+                                Use for compliance checks, fraud screening, or 'show me transactions \
+                                that need review'.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -635,10 +745,11 @@ pub fn tool_list() -> Value {
             },
             {
                 "name": "summarize_period",
-                "description": "Produce a natural-language financial summary for a date range: entry counts \
-                                by status, total debit volume, success rate, sequence range, Merkle commitment, \
-                                and chain integrity. Use when a user asks 'summarize last month' or \
-                                'what happened in September?'",
+                "description": "Summarize one domain over a date range (by effective_at) from a scan of every \
+                                entry: counts by status, debit volume per currency, sequence range, hash \
+                                chain check and Merkle root over that range. Returns a Status line. Use \
+                                when a user asks 'summarize last month' or 'what happened in \
+                                September?'",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -651,10 +762,10 @@ pub fn tool_list() -> Value {
             },
             {
                 "name": "audit_report",
-                "description": "Generate a structured cryptographic audit evidence report for a period. \
-                                Includes ledger summary, hash chain verification, Merkle commitment, sample \
-                                entries with content hashes, and instructions for independent verification. \
-                                Suitable for presenting to an auditor or regulator.",
+                "description": "Generate a cryptographic audit evidence report for one domain over a period: \
+                                everything summarize_period returns, plus a whole-ledger chain check, \
+                                sample entries with content hashes, and how to produce an audit package \
+                                an auditor can verify offline. Returns a Status line.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

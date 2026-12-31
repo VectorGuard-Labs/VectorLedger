@@ -45,6 +45,12 @@ fn free_addr() -> String {
 fn ledger_data(dir: &std::path::Path) -> (LedgerStore, UserStore, Arc<AuditLog>) {
     std::fs::create_dir_all(dir.join("wal")).unwrap();
     std::fs::create_dir_all(dir.join("pages")).unwrap();
+    std::fs::create_dir_all(dir.join("keys")).unwrap();
+    std::fs::write(
+        dir.join("keys").join("db_signing_key.hex"),
+        hex::encode(vledger_crypto::sign::DbSigningKey::generate().to_bytes()),
+    )
+    .unwrap();
     let mut ledger = LedgerStore::open(dir).unwrap();
     let cash = ledger
         .create_account(Account::new(
@@ -232,7 +238,81 @@ async fn evidence_tools_work_in_network_mode() {
         )
         .await;
     assert!(!is_error, "{text}");
-    assert!(text.contains("path resolves to the root"), "{text}");
+    assert!(text.contains("Status: VERIFIED"), "{text}");
+    assert!(text.contains("BLAKE3(0x00 || content_hash)"), "{text}");
+    assert!(!text.contains("XOR ") && !text.contains('⊕'), "{text}");
+
+    // CASH received three debits totalling 600 minor units. The previous SQL
+    // implementation could not filter lines by account and reported 0.
+    let (text, is_error) = audrey
+        .call("reconcile_account", json!({ "account": "CASH" }))
+        .await;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("Status: VERIFIED"), "{text}");
+    assert!(text.contains("| Total debits | USD 6.00 |"), "{text}");
+    assert!(text.contains("| Recomputed balance | USD 6.00 |"), "{text}");
+    assert!(text.contains("scanned all 3 journal entries"), "{text}");
+
+    let (text, is_error) = audrey
+        .call("explain_balance", json!({ "account": "REV", "limit": 2 }))
+        .await;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("Total credits: USD 6.00"), "{text}");
+    assert!(text.contains("Most recent 2 lines"), "{text}");
+    assert!(text.contains("| 3 |"), "{text}");
+
+    let (text, is_error) = audrey
+        .call("reconcile_account", json!({ "account": "NOPE" }))
+        .await;
+    assert!(is_error);
+    assert!(text.contains("not found"), "{text}");
+
+    let (text, is_error) = audrey
+        .call(
+            "summarize_period",
+            json!({ "from": "2000-01-01", "to": "2999-12-31" }),
+        )
+        .await;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("| Posted | 3 |"), "{text}");
+
+    let (text, is_error) = audrey.call("find_policy_violations", json!({})).await;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("Posted without an external_ref: 3"), "{text}");
+
+    let (text, is_error) = audrey
+        .call(
+            "audit_report",
+            json!({ "from": "2000-01-01", "to": "2999-12-31" }),
+        )
+        .await;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("Merkle root over sequences 1–3:"), "{text}");
+
+    let (text, is_error) = audrey
+        .call("investigate_entry", json!({ "sequence": 2 }))
+        .await;
+    assert!(!is_error, "{text}");
+    assert!(text.starts_with("Status: VERIFIED"), "{text}");
+    assert!(text.contains("| Reconciliation of REV |"), "{text}");
+
+    let (text, is_error) = audrey.call("create_checkpoint", json!({})).await;
+    assert!(!is_error, "{text}");
+    let checkpoint: serde_json::Value =
+        serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap();
+    let (text, is_error) = audrey
+        .call("verify_checkpoint", json!({ "checkpoint": checkpoint }))
+        .await;
+    assert!(!is_error, "{text}");
+    assert!(
+        text.contains("Ledger has the recorded chain hash at #3: yes"),
+        "{text}"
+    );
+
+    let (text, is_error) = audrey.call("verify_chain", json!({})).await;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("Status: VERIFIED"), "{text}");
+    assert!(text.contains("It is not a Merkle root"), "{text}");
 
     let (text, is_error) = audrey.call("query_audit_log", json!({ "limit": 10 })).await;
     assert!(!is_error, "{text}");

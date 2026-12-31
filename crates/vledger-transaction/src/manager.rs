@@ -369,6 +369,13 @@ impl TransactionManager {
         })
     }
 
+    /// The signing key's public half, when signing is enabled.
+    pub fn signing_public_key(&self) -> Option<[u8; 32]> {
+        self.signing_key
+            .as_ref()
+            .map(|sk| sk.public_key().to_bytes())
+    }
+
     /// Return the WAL's `FlushState` handle (for the group-commit flusher).
     /// Returns `None` if the WAL is not in `GroupCommit` mode.
     pub fn wal_flush_state(&self) -> Option<std::sync::Arc<vledger_wal::FlushState>> {

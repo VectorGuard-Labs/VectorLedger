@@ -53,7 +53,7 @@ pub struct Request {
     pub admin: Option<AdminCommand>,
     /// Approval workflow command.
     pub approval: Option<ApprovalCommand>,
-    /// Evidence command (inclusion proof, compliance check, audit log).
+    /// Evidence command (inclusion proof, reconciliation, compliance check, audit log).
     pub evidence: Option<EvidenceCommand>,
 }
 
@@ -67,6 +67,39 @@ pub enum EvidenceCommand {
         sequence: u64,
         from_seq: u64,
         to_seq: u64,
+    },
+    /// Recompute one account's balance from its journal lines and return its
+    /// latest `recent` lines (tenant-scoped).
+    ReconcileAccount {
+        account: String,
+        #[serde(default)]
+        recent: usize,
+    },
+    /// Counts, volumes, and integrity evidence for one domain over a period
+    /// (tenant-scoped).
+    PeriodSummary {
+        #[serde(flatten)]
+        query: crate::evidence::PeriodQuery,
+    },
+    /// Entries that break the large-amount, stale-pending, missing-reference,
+    /// or failed-entry policies (tenant-scoped).
+    PolicyScan {
+        #[serde(flatten)]
+        query: crate::evidence::PolicyQuery,
+    },
+    /// Gather, cross-check, and label the evidence about one entry
+    /// (tenant-scoped; a checkpoint needs unrestricted admin/auditor).
+    InvestigateEntry {
+        #[serde(flatten)]
+        query: crate::investigation::InvestigationQuery,
+    },
+    /// Sign a checkpoint at the newest entry (admin/auditor, unrestricted).
+    CreateCheckpoint,
+    /// Check the ledger against a checkpoint (admin/auditor, unrestricted).
+    VerifyCheckpoint {
+        checkpoint: crate::investigation::Checkpoint,
+        #[serde(default)]
+        trusted_pubkey: Option<String>,
     },
     /// SOC 2 or PCI-DSS evaluation (admin/auditor, unrestricted).
     ComplianceCheck {

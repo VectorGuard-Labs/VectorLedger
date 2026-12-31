@@ -6,7 +6,8 @@ this machine: the Ollama endpoint must be a loopback address and only the
 approved local models below can be selected.
 
 Approved models (pull them first with `ollama pull <model>`):
-  qwen3.5:9b (default)  granite4.2:8b  gemma4:e4b  gpt-oss:20b
+  qwen3.5:9b (default)  granite4.2:8b  gemma4:e4b  gpt-oss:20b  deepseek-r1:7b
+  gemma4:e4b-8k  gpt-oss:20b-8k  qwen3.5-16k:latest
 
 Prerequisites:
   - Ollama running locally (`ollama serve`)
@@ -35,7 +36,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-APPROVED_MODELS = ("qwen3.5:9b", "granite4.2:8b", "gemma4:e4b", "gpt-oss:20b")
+APPROVED_MODELS = (
+    "qwen3.5:9b",
+    "granite4.2:8b",
+    "gemma4:e4b",
+    "gpt-oss:20b",
+    "deepseek-r1:7b",
+    "gemma4:e4b-8k",
+    "gpt-oss:20b-8k",
+    "qwen3.5-16k:latest",
+)
 DEFAULT_MODEL = "qwen3.5:9b"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_MCP_URL = "http://127.0.0.1:3000/message"

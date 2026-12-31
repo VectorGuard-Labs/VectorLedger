@@ -26,9 +26,11 @@ use tracing::debug;
 
 use std::sync::Arc;
 
+use crate::money::format_amount;
+
 use crate::entry_tools::{
-    chain_link_sql, entry_status_sql, render_entry_status, render_verify_entry, sequence_arg,
-    verify_entry_sql, Table, VerifyEntryRows,
+    chain_link_sql, entry_status_sql, render_entry_status, render_verify_chain,
+    render_verify_entry, sequence_arg, verify_entry_sql, Table, VerifyEntryRows,
 };
 
 // Maximum response frame size accepted from the vledger server.
@@ -436,47 +438,12 @@ fn escape(s: &str) -> String {
     s.replace('\'', "''")
 }
 
-/// Validate that `s` is a safe ISO-8601 date or datetime string.
-///
-/// Accepts only digits, hyphens, colons, 'T', 'Z', and '+'/'-'.
-/// Rejects any character that could be used to break out of a SQL string literal.
-fn validate_iso8601_timestamp(s: &str) -> Result<()> {
-    if s.is_empty() || s.len() > 32 {
-        anyhow::bail!("timestamp '{}' is not a valid ISO-8601 date or datetime", s);
-    }
-    for ch in s.chars() {
-        if !matches!(ch, '0'..='9' | '-' | ':' | 'T' | 'Z' | '+') {
-            anyhow::bail!(
-                "timestamp '{}' contains invalid character '{}'; \
-                 only ISO-8601 dates (YYYY-MM-DD) and datetimes (YYYY-MM-DDTHH:MM:SSZ) are accepted",
-                s, ch
-            );
-        }
-    }
-    let bytes = s.as_bytes();
-    if bytes.len() < 10 || !bytes[0..4].iter().all(|b| b.is_ascii_digit()) || bytes[4] != b'-' {
-        anyhow::bail!("timestamp '{}' is not a valid ISO-8601 date or datetime", s);
-    }
-    Ok(())
-}
-
 /// Escape a value for use in a SQL `LIKE` pattern (use with `ESCAPE '\'`).
 fn escape_like(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_")
         .replace('\'', "''")
-}
-
-fn format_amount(minor_units: i64, currency: &str) -> String {
-    let zero_decimal = matches!(currency, "JPY" | "KRW" | "VND" | "CLP" | "IDR");
-    if zero_decimal {
-        format!("{currency} {minor_units}")
-    } else {
-        let dollars = minor_units / 100;
-        let cents = (minor_units % 100).abs();
-        format!("{currency} {dollars}.{cents:02}")
-    }
 }
 
 /// Dispatch a tool call in network mode (proxy to running vledger server).
@@ -551,12 +518,16 @@ pub async fn dispatch_tool_network(
         }
 
         "verify_chain" => {
-            let sql = match (args["from_seq"].as_u64(), args["to_seq"].as_u64()) {
-                (Some(from), Some(to)) => format!("SELECT VERIFY_CHAIN({from}, {to})"),
-                _ => "SELECT VERIFY_CHAIN()".to_string(),
+            let range = match (args["from_seq"].as_u64(), args["to_seq"].as_u64()) {
+                (Some(from), Some(to)) => Some((from, to)),
+                _ => None,
+            };
+            let sql = match range {
+                Some((from, to)) => format!("SELECT VERIFY_CHAIN({from}, {to})"),
+                None => "SELECT VERIFY_CHAIN()".to_string(),
             };
             match conn.execute_sql(&sql).await {
-                Ok(resp) => Ok(ok_text(response_to_text(&resp))),
+                Ok(resp) => Ok(render_verify_chain(range, &response_to_text(&resp))),
                 Err(e) => Ok(err_text(format!("Chain verification failed: {e}"))),
             }
         }
@@ -576,458 +547,6 @@ pub async fn dispatch_tool_network(
         }
 
         // High-order tools: translate to SQL chains and proxy each
-        "explain_balance" => {
-            let account = args["account"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("'account' required"))?;
-            let limit = args["limit"].as_u64().unwrap_or(20);
-            let esc = escape(account);
-
-            // Resolve account
-            let acct_resp = conn.execute_sql(
-                &format!("SELECT id, code, name, account_type, currency, balance FROM accounts WHERE code = '{esc}'")
-            ).await.unwrap_or(serde_json::json!({"ok":false}));
-
-            let rows = acct_resp["rows"].as_array();
-            let (acct_id, acct_code, acct_name, acct_type, currency, bal_raw) =
-                if let Some(r) = rows.and_then(|r| r.first()).and_then(|r| r.as_array()) {
-                    (
-                        r.first().and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        r.get(1)
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(account)
-                            .to_string(),
-                        r.get(2)
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(account)
-                            .to_string(),
-                        r.get(3)
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("Asset")
-                            .to_string(),
-                        r.get(4)
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("USD")
-                            .to_string(),
-                        r.get(5)
-                            .and_then(|v| v.as_str())
-                            .and_then(|s| s.parse::<i64>().ok())
-                            .unwrap_or(0),
-                    )
-                } else {
-                    return Ok(err_text(format!("Account '{account}' not found")));
-                };
-
-            let debit_resp = conn.execute_sql(
-                &format!("SELECT date, sequence, description, amount, currency FROM ledger_lines WHERE account_id = '{acct_id}' AND dr_cr = 'Debit' LIMIT {limit}")
-            ).await.unwrap_or_default_json();
-
-            let credit_resp = conn.execute_sql(
-                &format!("SELECT date, sequence, description, amount, currency FROM ledger_lines WHERE account_id = '{acct_id}' AND dr_cr = 'Credit' LIMIT {limit}")
-            ).await.unwrap_or_default_json();
-
-            let normal_dir = if acct_type == "Asset" || acct_type == "Expense" {
-                "Debit"
-            } else {
-                "Credit"
-            };
-
-            let mut out = format!("## Balance Explanation — {acct_name} ({acct_code})\n\n");
-            out.push_str(&format!("**Account type:** {acct_type}  \n"));
-            out.push_str(&format!("**Normal balance direction:** {normal_dir}  \n"));
-            out.push_str(&format!(
-                "**Current balance:** {}\n\n",
-                format_amount(bal_raw, &currency)
-            ));
-            out.push_str("### Recent debits\n\n");
-            out.push_str(&response_to_text(&debit_resp));
-            out.push_str("\n### Recent credits\n\n");
-            out.push_str(&response_to_text(&credit_resp));
-
-            Ok(ok_text(out))
-        }
-
-        "reconcile_account" => {
-            let account = args["account"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("'account' required"))?;
-            let esc = escape(account);
-
-            let acct_resp = conn.execute_sql(
-                &format!("SELECT id, code, name, account_type, currency, balance FROM accounts WHERE code = '{esc}'")
-            ).await.unwrap_or_default_json();
-
-            let rows = acct_resp["rows"].as_array();
-            let (acct_id, acct_code, acct_name, acct_type, currency, stored_bal) =
-                if let Some(r) = rows.and_then(|r| r.first()).and_then(|r| r.as_array()) {
-                    (
-                        r.first().and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        r.get(1)
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(account)
-                            .to_string(),
-                        r.get(2)
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(account)
-                            .to_string(),
-                        r.get(3)
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("Asset")
-                            .to_string(),
-                        r.get(4)
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("USD")
-                            .to_string(),
-                        r.get(5)
-                            .and_then(|v| v.as_str())
-                            .and_then(|s| s.parse::<i64>().ok())
-                            .unwrap_or(0),
-                    )
-                } else {
-                    return Ok(err_text(format!("Account '{account}' not found")));
-                };
-
-            let dr_resp = conn.execute_sql(
-                &format!("SELECT SUM(amount) FROM ledger_lines WHERE account_id = '{acct_id}' AND dr_cr = 'Debit'")
-            ).await.unwrap_or_default_json();
-            let cr_resp = conn.execute_sql(
-                &format!("SELECT SUM(amount) FROM ledger_lines WHERE account_id = '{acct_id}' AND dr_cr = 'Credit'")
-            ).await.unwrap_or_default_json();
-
-            let total_debits: i64 = dr_resp["rows"]
-                .as_array()
-                .and_then(|r| r.first())
-                .and_then(|r| r.as_array())
-                .and_then(|r| r.first())
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            let total_credits: i64 = cr_resp["rows"]
-                .as_array()
-                .and_then(|r| r.first())
-                .and_then(|r| r.as_array())
-                .and_then(|r| r.first())
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-
-            let computed = if acct_type == "Asset" || acct_type == "Expense" {
-                total_debits - total_credits
-            } else {
-                total_credits - total_debits
-            };
-            let discrepancy = stored_bal - computed;
-            let is_ok = discrepancy == 0;
-
-            let mut out = format!("## Reconciliation — {acct_name} ({acct_code})\n\n");
-            out.push_str("| Field | Value |\n|---|---|\n");
-            out.push_str(&format!("| Account type | {acct_type} |\n"));
-            out.push_str(&format!(
-                "| Total debits | {} |\n",
-                format_amount(total_debits, &currency)
-            ));
-            out.push_str(&format!(
-                "| Total credits | {} |\n",
-                format_amount(total_credits, &currency)
-            ));
-            out.push_str(&format!(
-                "| Computed balance | {} |\n",
-                format_amount(computed, &currency)
-            ));
-            out.push_str(&format!(
-                "| Stored balance | {} |\n",
-                format_amount(stored_bal, &currency)
-            ));
-            out.push_str(&format!(
-                "| Discrepancy | {} |\n",
-                format_amount(discrepancy, &currency)
-            ));
-            out.push_str(&format!(
-                "| **Result** | **{}** |\n\n",
-                if is_ok {
-                    "✓ BALANCED"
-                } else {
-                    "✗ DISCREPANCY DETECTED"
-                }
-            ));
-
-            if !is_ok {
-                out.push_str(&format!(
-                    "Discrepancy of {}. Run `VERIFY_CHAIN()` and `vledger reconcile` to investigate.\n",
-                    format_amount(discrepancy.abs(), &currency)
-                ));
-            }
-
-            Ok(ok_text(out))
-        }
-
-        "find_policy_violations" => {
-            let threshold = args["large_amount_threshold_minor_units"]
-                .as_i64()
-                .unwrap_or(5_000_000);
-            let mut out = String::from("## Policy Violation Report\n\n");
-            let mut violations = 0usize;
-
-            if args["check_large_amounts"].as_bool().unwrap_or(true) {
-                let sql = format!("SELECT sequence, entry_id, description, amount, currency, dr_cr, date FROM ledger_lines WHERE amount > {threshold} LIMIT 50");
-                let resp = conn.execute_sql(&sql).await.unwrap_or_default_json();
-                let count = resp["rows"].as_array().map(|r| r.len()).unwrap_or(0);
-                violations += count;
-                if count > 0 {
-                    out.push_str(&format!(
-                        "### ⚠ Large Transactions (> {threshold} minor units)\n\n"
-                    ));
-                    out.push_str(&response_to_text(&resp));
-                    out.push('\n');
-                } else {
-                    out.push_str(&format!(
-                        "### ✓ Large Transactions — none above {threshold}\n\n"
-                    ));
-                }
-            }
-
-            if args["check_pending_too_long"].as_bool().unwrap_or(true) {
-                let sql = "SELECT sequence, id, description, domain, effective_at FROM ledger WHERE status = 'Pending' LIMIT 50";
-                let resp = conn.execute_sql(sql).await.unwrap_or_default_json();
-                let count = resp["rows"].as_array().map(|r| r.len()).unwrap_or(0);
-                violations += count;
-                if count > 0 {
-                    out.push_str("### ⚠ Pending Entries (unsettled)\n\n");
-                    out.push_str(&response_to_text(&resp));
-                    out.push('\n');
-                } else {
-                    out.push_str("### ✓ Pending Entries — none found\n\n");
-                }
-            }
-
-            if args["check_missing_external_ref"].as_bool().unwrap_or(true) {
-                let sql = "SELECT sequence, id, description, domain FROM ledger WHERE status = 'Posted' AND external_ref = '' LIMIT 50";
-                let resp = conn.execute_sql(sql).await.unwrap_or_default_json();
-                let count = resp["rows"].as_array().map(|r| r.len()).unwrap_or(0);
-                violations += count;
-                if count > 0 {
-                    out.push_str("### ⚠ Posted Entries Missing External Reference\n\n");
-                    out.push_str(&response_to_text(&resp));
-                    out.push('\n');
-                } else {
-                    out.push_str("### ✓ External References — all posted entries have one\n\n");
-                }
-            }
-
-            if args["check_failed_entries"].as_bool().unwrap_or(true) {
-                let sql = "SELECT sequence, id, description, domain, effective_at FROM ledger WHERE status = 'Failed' LIMIT 50";
-                let resp = conn.execute_sql(sql).await.unwrap_or_default_json();
-                let count = resp["rows"].as_array().map(|r| r.len()).unwrap_or(0);
-                violations += count;
-                if count > 0 {
-                    out.push_str("### ⚠ Failed Entries\n\n");
-                    out.push_str(&response_to_text(&resp));
-                    out.push('\n');
-                } else {
-                    out.push_str("### ✓ Failed Entries — none found\n\n");
-                }
-            }
-
-            out.push_str(&format!("---\n\n**Total violations: {}**\n", violations));
-            Ok(ok_text(out))
-        }
-
-        "summarize_period" => {
-            let from = args["from"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("'from' required"))?;
-            let to = args["to"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("'to' required"))?;
-            let domain = args["domain"].as_str().unwrap_or("main");
-
-            // Validate date inputs before interpolation — rejects any SQL metacharacter.
-            validate_iso8601_timestamp(from)
-                .map_err(|e| anyhow::anyhow!("'from' parameter invalid: {e}"))?;
-            validate_iso8601_timestamp(to)
-                .map_err(|e| anyhow::anyhow!("'to' parameter invalid: {e}"))?;
-
-            let from_ts = if from.contains('T') {
-                from.to_string()
-            } else {
-                format!("{from}T00:00:00Z")
-            };
-            let to_ts = if to.contains('T') {
-                to.to_string()
-            } else {
-                format!("{to}T23:59:59Z")
-            };
-            let bf = format!(
-                "effective_at >= '{from_ts}' AND effective_at <= '{to_ts}' AND domain = '{}'",
-                escape(domain)
-            );
-
-            let posted = conn
-                .execute_sql(&format!(
-                    "SELECT COUNT(sequence) FROM ledger WHERE {bf} AND status = 'Posted'"
-                ))
-                .await
-                .unwrap_or_default_json();
-            let failed = conn
-                .execute_sql(&format!(
-                    "SELECT COUNT(sequence) FROM ledger WHERE {bf} AND status = 'Failed'"
-                ))
-                .await
-                .unwrap_or_default_json();
-            let pending = conn
-                .execute_sql(&format!(
-                    "SELECT COUNT(sequence) FROM ledger WHERE {bf} AND status = 'Pending'"
-                ))
-                .await
-                .unwrap_or_default_json();
-            let chain = conn
-                .execute_sql("SELECT VERIFY_CHAIN()")
-                .await
-                .unwrap_or_default_json();
-
-            let get_count = |r: &Value| -> i64 {
-                r["rows"]
-                    .as_array()
-                    .and_then(|a| a.first())
-                    .and_then(|r| r.as_array())
-                    .and_then(|r| r.first())
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0)
-            };
-
-            let n_posted = get_count(&posted);
-            let n_failed = get_count(&failed);
-            let n_pending = get_count(&pending);
-            let chain_ok = response_to_text(&chain).to_uppercase().contains("OK");
-            let success_rate = if n_posted + n_failed > 0 {
-                (n_posted as f64 / (n_posted + n_failed) as f64 * 100.0) as u64
-            } else {
-                100
-            };
-
-            let mut out = format!("## Period Summary — {domain}\n**Period:** {from} to {to}\n\n");
-            out.push_str("| Status | Count |\n|---|---|\n");
-            out.push_str(&format!("| Posted | {n_posted} |\n| Pending | {n_pending} |\n| Failed | {n_failed} |\n| Success rate | {success_rate}% |\n\n"));
-            out.push_str(&format!(
-                "**Chain integrity:** {}\n",
-                if chain_ok {
-                    "✓ VERIFIED"
-                } else {
-                    "✗ BROKEN"
-                }
-            ));
-
-            Ok(ok_text(out))
-        }
-
-        "audit_report" => {
-            let from = args["from"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("'from' required"))?;
-            let to = args["to"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("'to' required"))?;
-            let tenant = args["tenant"].as_str().unwrap_or("VectorLedger Customer");
-            let domain = args["domain"].as_str().unwrap_or("main");
-
-            // Validate date inputs before interpolation — rejects any SQL metacharacter.
-            validate_iso8601_timestamp(from)
-                .map_err(|e| anyhow::anyhow!("'from' parameter invalid: {e}"))?;
-            validate_iso8601_timestamp(to)
-                .map_err(|e| anyhow::anyhow!("'to' parameter invalid: {e}"))?;
-
-            let from_ts = if from.contains('T') {
-                from.to_string()
-            } else {
-                format!("{from}T00:00:00Z")
-            };
-            let to_ts = if to.contains('T') {
-                to.to_string()
-            } else {
-                format!("{to}T23:59:59Z")
-            };
-            let bf = format!(
-                "effective_at >= '{from_ts}' AND effective_at <= '{to_ts}' AND domain = '{}'",
-                escape(domain)
-            );
-
-            let count_resp = conn
-                .execute_sql(&format!("SELECT COUNT(sequence) FROM ledger WHERE {bf}"))
-                .await
-                .unwrap_or_default_json();
-            let seq_resp = conn
-                .execute_sql(&format!(
-                    "SELECT MIN(sequence), MAX(sequence) FROM ledger WHERE {bf}"
-                ))
-                .await
-                .unwrap_or_default_json();
-            let chain_resp = conn
-                .execute_sql("SELECT VERIFY_CHAIN()")
-                .await
-                .unwrap_or_default_json();
-            let sample_resp = conn.execute_sql(&format!("SELECT sequence, id, status, description, effective_at, content_hash FROM ledger WHERE {bf} LIMIT 5")).await.unwrap_or_default_json();
-
-            let entry_count: i64 = count_resp["rows"]
-                .as_array()
-                .and_then(|a| a.first())
-                .and_then(|r| r.as_array())
-                .and_then(|r| r.first())
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-
-            let (min_seq, max_seq) = seq_resp["rows"]
-                .as_array()
-                .and_then(|a| a.first())
-                .and_then(|r| r.as_array())
-                .map(|r| {
-                    (
-                        r.first()
-                            .and_then(|v| v.as_str())
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or(0),
-                        r.get(1)
-                            .and_then(|v| v.as_str())
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or(0),
-                    )
-                })
-                .unwrap_or((0, 0));
-
-            let chain_ok = response_to_text(&chain_resp).to_uppercase().contains("OK");
-
-            let merkle_root = if min_seq > 0 && max_seq >= min_seq {
-                conn.execute_sql(&format!("SELECT MERKLE_ROOT({min_seq}, {max_seq})"))
-                    .await
-                    .ok()
-                    .and_then(|r| {
-                        r["rows"]
-                            .as_array()?
-                            .first()?
-                            .as_array()?
-                            .get(3)?
-                            .as_str()
-                            .map(|s| s.to_string())
-                    })
-                    .unwrap_or_else(|| "unavailable".to_string())
-            } else {
-                "no entries".to_string()
-            };
-
-            let mut out = format!("# Cryptographic Audit Report\n\n**Tenant:** {tenant}  \n**Period:** {from} to {to}  \n**Domain:** {domain}\n\n");
-            out.push_str("---\n\n## 1. Ledger Summary\n\n");
-            out.push_str(&format!("| Field | Value |\n|---|---|\n| Total entries | {entry_count} |\n| First sequence | {min_seq} |\n| Last sequence | {max_seq} |\n| Chain integrity | {} |\n\n",
-                if chain_ok { "✓ VERIFIED" } else { "✗ BROKEN" }));
-            out.push_str("## 2. Merkle Commitment\n\n");
-            out.push_str(&format!("```\nMerkle root: {merkle_root}\nSequences:   {min_seq} – {max_seq}\nEntries:     {entry_count}\n```\n\n"));
-            out.push_str("## 3. Sample Entries\n\n");
-            out.push_str(&response_to_text(&sample_resp));
-            out.push_str("\n## 4. Verification\n\n```bash\nvledger verify-audit-package --file audit.json\n```\n");
-
-            Ok(ok_text(out))
-        }
-
         "resolve_account" => {
             let query = args["query"]
                 .as_str()
@@ -1368,9 +887,17 @@ pub async fn dispatch_tool_network(
             }
         }
 
-        "get_inclusion_proof" | "run_compliance_check" | "query_audit_log" => {
-            crate::evidence_tools::network(name, args, conn).await
-        }
+        "get_inclusion_proof"
+        | "reconcile_account"
+        | "explain_balance"
+        | "summarize_period"
+        | "audit_report"
+        | "find_policy_violations"
+        | "investigate_entry"
+        | "create_checkpoint"
+        | "verify_checkpoint"
+        | "run_compliance_check"
+        | "query_audit_log" => crate::evidence_tools::network(name, args, conn).await,
 
         other => anyhow::bail!("Unknown tool: {other}"),
     }

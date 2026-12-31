@@ -14,6 +14,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 mod approval_cmd;
 mod audit_package;
 mod backup;
+mod checkpoint_cmd;
 mod export;
 mod key_rotation;
 mod license_install;
@@ -252,8 +253,9 @@ enum Commands {
     /// these tools: query_ledger, post_entry, get_balance, list_accounts,
     /// query_ledger_lines, verify_chain, merkle_root.
     ///
-    /// Agentic AI uses local Ollama models only (granite4.2:8b, qwen3.5:9b,
-    /// gemma4:e4b, gpt-oss:20b) via the bundled bridge script:
+    /// Agentic AI uses local Ollama models only (qwen3.5:9b, granite4.2:8b,
+    /// gemma4:e4b, gpt-oss:20b, deepseek-r1:7b, gemma4:e4b-8k, gpt-oss:20b-8k,
+    /// qwen3.5-16k:latest) via the bundled bridge script:
     ///
     ///   python3 mcp-ollama.py --model qwen3.5:9b
     ///
@@ -579,6 +581,16 @@ enum Commands {
         file: PathBuf,
     },
 
+    /// Sign a checkpoint of the ledger, or check the ledger against one.
+    ///
+    /// A checkpoint records the newest entry's sequence and chain hash,
+    /// signed with the database key. Keep it outside this system; verifying
+    /// it later shows whether the ledger still extends that exact history.
+    Checkpoint {
+        #[command(subcommand)]
+        action: CheckpointAction,
+    },
+
     /// Seed the database with randomly generated journal entries for testing.
     /// Generates realistic double-entry transactions with random amounts,
     /// accounts, currencies, and descriptions. Does not require a running server.
@@ -754,6 +766,26 @@ enum LicenseAction {
         /// File containing the API token (mode 0600 recommended).
         #[arg(long)]
         token_file: Option<PathBuf>,
+    },
+}
+
+/// Sub-actions for `vledger checkpoint`.
+#[derive(Subcommand)]
+enum CheckpointAction {
+    /// Sign a checkpoint at the newest entry and write it to a file.
+    Create {
+        /// Output file. Default: ./vledger-checkpoint-<sequence>.json
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Check that the ledger still extends a checkpoint. Exits non-zero if not.
+    Verify {
+        /// Checkpoint file from `vledger checkpoint create`.
+        #[arg(short = 'f', long)]
+        file: PathBuf,
+        /// Hex public key you trust to have signed it (recommended).
+        #[arg(long)]
+        trusted_pubkey: Option<String>,
     },
 }
 
@@ -1140,6 +1172,15 @@ async fn main() -> Result<()> {
             output,
         } => cmd_audit_proof(&cli.data_dir, &commitment, sequence, output.as_deref()).await,
         Commands::VerifyAuditPackage { file } => cmd_verify_audit_package(&file).await,
+        Commands::Checkpoint { action } => match action {
+            CheckpointAction::Create { output } => {
+                checkpoint_cmd::create(&cli.data_dir, output.as_deref())
+            }
+            CheckpointAction::Verify {
+                file,
+                trusted_pubkey,
+            } => checkpoint_cmd::verify(&cli.data_dir, &file, trusted_pubkey.as_deref()),
+        },
         Commands::Seed {
             entries,
             accounts,
@@ -2230,8 +2271,16 @@ SELECT MERKLE_ROOT(seq)             -- root for a single entry
 const LOCAL_LLM_BASE_URL: &str = "http://127.0.0.1:11434/v1";
 
 /// Local Ollama models approved for `--ask`. The first entry is the default.
-const APPROVED_LOCAL_MODELS: [&str; 4] =
-    ["qwen3.5:9b", "granite4.2:8b", "gemma4:e4b", "gpt-oss:20b"];
+const APPROVED_LOCAL_MODELS: [&str; 8] = [
+    "qwen3.5:9b",
+    "granite4.2:8b",
+    "gemma4:e4b",
+    "gpt-oss:20b",
+    "deepseek-r1:7b",
+    "gemma4:e4b-8k",
+    "gpt-oss:20b-8k",
+    "qwen3.5-16k:latest",
+];
 
 /// Translate a natural-language question to a VectorLedger SQL statement
 /// using an approved model on the local Ollama server.

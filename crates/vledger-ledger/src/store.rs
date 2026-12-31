@@ -150,6 +150,53 @@ pub struct ReconciliationDiscrepancy {
     pub delta: i128,
 }
 
+/// One account's reconciliation: its running balance cache compared with a
+/// recomputation from every posted journal line, using the same rules as
+/// [`LedgerStore::reconcile`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountReconciliation {
+    pub account_id: AccountId,
+    /// Sum of debit lines on entries that count toward balances.
+    pub total_debits: i128,
+    /// Sum of credit lines on entries that count toward balances.
+    pub total_credits: i128,
+    /// Balance in the account's normal direction, recomputed from lines.
+    pub recomputed_balance: i128,
+    /// The running balance the ledger reports for the account.
+    pub cached_balance: i128,
+    /// Journal entries scanned to produce the recomputation.
+    pub entries_scanned: u64,
+    /// Lines on this account that were counted.
+    pub lines_counted: u64,
+    /// The account's most recent lines (any status), oldest first.
+    pub recent_lines: Vec<AccountLine>,
+}
+
+/// One journal line on an account, with the entry it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountLine {
+    pub sequence: u64,
+    pub effective_at: chrono::DateTime<Utc>,
+    pub description: String,
+    pub dr_cr: DrCr,
+    pub amount: i128,
+    pub status: EntryStatus,
+}
+
+/// Whether an entry with this status counts toward account balances.
+fn counts_toward_balance(status: EntryStatus) -> bool {
+    matches!(status, EntryStatus::Posted | EntryStatus::Reversal)
+}
+
+/// A line's signed effect on its account's balance in the normal direction.
+fn signed_delta(account: &Account, line: &JournalLine) -> i128 {
+    let sign = account.account_type.normal_balance_sign() as i128;
+    match line.dr_cr {
+        DrCr::Debit => line.amount.as_i128() * sign,
+        DrCr::Credit => -line.amount.as_i128() * sign,
+    }
+}
+
 // ── ReconciliationRecord (Fix #38) ────────────────────────────────────────────
 
 /// An immutable, append-only record of a single reconciliation run.
@@ -1877,6 +1924,20 @@ impl LedgerStore {
         self.tx_manager.sign_bytes(message)
     }
 
+    /// The database signing key's public half, when a key is configured.
+    pub fn signing_public_key(&self) -> Option<[u8; 32]> {
+        self.tx_manager.signing_public_key()
+    }
+
+    /// Sequence of the newest entry, or `None` for an empty ledger.
+    ///
+    /// # Errors
+    /// Returns the storage error when the index cannot be read.
+    pub fn last_sequence(&self) -> Result<Option<u64>, LedgerError> {
+        let max = self.entry_db.max_sequence()?;
+        Ok((max > 0).then_some(max))
+    }
+
     /// Return the WAL directory path (used by the group-commit flusher).
     pub fn wal_dir(&self) -> std::path::PathBuf {
         if let Some(ref d) = self.data_dir {
@@ -2091,8 +2152,7 @@ impl LedgerStore {
         // Recompute balances from entries streamed from SQLite — constant RAM.
         let mut recomputed: HM<AccountId, i128> = HM::new();
         let _ = self.entry_db.stream_all(|entry| {
-            let affects = matches!(entry.status, EntryStatus::Posted | EntryStatus::Reversal);
-            if !affects {
+            if !counts_toward_balance(entry.status) {
                 return Ok(());
             }
             for line in &entry.lines {
@@ -2100,12 +2160,7 @@ impl LedgerStore {
                     Some(a) => a,
                     None => continue,
                 };
-                let sign = acct.account_type.normal_balance_sign() as i128;
-                let delta = match line.dr_cr {
-                    DrCr::Debit => line.amount.as_i128() * sign,
-                    DrCr::Credit => -line.amount.as_i128() * sign,
-                };
-                *recomputed.entry(line.account_id).or_insert(0) += delta;
+                *recomputed.entry(line.account_id).or_insert(0) += signed_delta(acct, line);
             }
             Ok(())
         });
@@ -2137,6 +2192,68 @@ impl LedgerStore {
             }
         }
         discrepancies
+    }
+
+    /// Reconcile one account: recompute its balance from every journal entry
+    /// and compare it with the running balance cache, using the same rules
+    /// as [`reconcile`](Self::reconcile). Also returns the account's last
+    /// `recent` lines.
+    ///
+    /// # Errors
+    /// Returns `AccountNotFound` for an unknown account, or the storage error
+    /// if the entry scan fails, so a failed scan is never reported as a
+    /// zero balance.
+    pub fn reconcile_account(
+        &self,
+        account_id: &AccountId,
+        recent: usize,
+    ) -> Result<AccountReconciliation, LedgerError> {
+        let account = self
+            .accounts
+            .get(account_id)
+            .ok_or_else(|| LedgerError::AccountNotFound(account_id.to_string()))?;
+        let mut result = AccountReconciliation {
+            account_id: *account_id,
+            total_debits: 0,
+            total_credits: 0,
+            recomputed_balance: 0,
+            cached_balance: self.balance(account_id),
+            entries_scanned: 0,
+            lines_counted: 0,
+            recent_lines: Vec::new(),
+        };
+        let mut recent_lines = std::collections::VecDeque::with_capacity(recent);
+        self.entry_db.stream_all(|entry| {
+            result.entries_scanned += 1;
+            let counts = counts_toward_balance(entry.status);
+            for line in entry.lines.iter().filter(|l| l.account_id == *account_id) {
+                if recent > 0 {
+                    if recent_lines.len() == recent {
+                        recent_lines.pop_front();
+                    }
+                    recent_lines.push_back(AccountLine {
+                        sequence: entry.sequence,
+                        effective_at: entry.effective_at,
+                        description: entry.description.clone(),
+                        dr_cr: line.dr_cr,
+                        amount: line.amount.as_i128(),
+                        status: entry.status,
+                    });
+                }
+                if !counts {
+                    continue;
+                }
+                match line.dr_cr {
+                    DrCr::Debit => result.total_debits += line.amount.as_i128(),
+                    DrCr::Credit => result.total_credits += line.amount.as_i128(),
+                }
+                result.recomputed_balance += signed_delta(account, line);
+                result.lines_counted += 1;
+            }
+            Ok(())
+        })?;
+        result.recent_lines = recent_lines.into();
+        Ok(result)
     }
 
     // ── Reconciliation with persistence (Fix #38) ────────────────────────
@@ -2423,6 +2540,49 @@ mod tests {
 
         assert_eq!(store.balance(&cash), -4000);
         store.verify_chain_integrity().unwrap();
+    }
+
+    /// `reconcile_account` recomputes each side's totals from the journal and
+    /// agrees with the running balance, including for an overdrawn Asset
+    /// account and a credit-normal Income account.
+    #[test]
+    fn reconcile_account_matches_running_balance() {
+        let (_dir, mut store) = open_tmp();
+        let (cash, revenue) = add_accounts(&mut store);
+        for (debit, credit, amount) in [(cash, revenue, 5000), (revenue, cash, 9000)] {
+            let amount = Amount::new(amount).unwrap();
+            let e = JournalEntryBuilder::new("move", "test")
+                .debit(debit, amount, "USD")
+                .credit(credit, amount, "USD")
+                .build();
+            store.post_entry(e).unwrap();
+        }
+
+        let cash_rec = store.reconcile_account(&cash, 1).unwrap();
+        assert_eq!(cash_rec.total_debits, 5000);
+        assert_eq!(cash_rec.total_credits, 9000);
+        assert_eq!(cash_rec.recomputed_balance, -4000);
+        assert_eq!(cash_rec.cached_balance, -4000);
+        assert_eq!(cash_rec.entries_scanned, 2);
+        assert_eq!(cash_rec.lines_counted, 2);
+        assert_eq!(cash_rec.recent_lines.len(), 1);
+        assert_eq!(cash_rec.recent_lines[0].sequence, 2);
+        assert_eq!(cash_rec.recent_lines[0].dr_cr, DrCr::Credit);
+
+        let rev_rec = store.reconcile_account(&revenue, 0).unwrap();
+        assert_eq!(rev_rec.recomputed_balance, 5000 - 9000);
+        assert_eq!(rev_rec.recomputed_balance, rev_rec.cached_balance);
+        assert!(store.reconcile().is_empty());
+    }
+
+    #[test]
+    fn reconcile_account_rejects_unknown_account() {
+        let (_dir, store) = open_tmp();
+        let missing = uuid::Uuid::new_v4();
+        assert!(matches!(
+            store.reconcile_account(&missing, 0),
+            Err(LedgerError::AccountNotFound(_))
+        ));
     }
 
     #[test]

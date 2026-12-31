@@ -1,6 +1,8 @@
 //! Behaviour tests for the single-entry and evidence MCP tools:
 //! `verify_entry`, `get_entry_status`, `get_inclusion_proof`,
-//! `run_compliance_check`, and `query_audit_log`.
+//! `reconcile_account`, `explain_balance`, `summarize_period`, `audit_report`,
+//! `find_policy_violations`, `investigate_entry`, `create_checkpoint`,
+//! `verify_checkpoint`, `run_compliance_check`, and `query_audit_log`.
 
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
@@ -479,7 +481,7 @@ fn audit_log_rejects_bad_arguments_and_unprivileged_roles() {
 fn new_tools_are_advertised_with_required_fields() {
     let tools = vledger_mcp::tool_list();
     let tools = tools["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 21, "expected 21 tools");
+    assert_eq!(tools.len(), 24, "expected 24 tools");
     for (name, required) in [
         ("verify_entry", vec!["sequence"]),
         ("get_entry_status", vec!["sequence"]),
@@ -488,6 +490,8 @@ fn new_tools_are_advertised_with_required_fields() {
             vec!["sequence", "from_seq", "to_seq"],
         ),
         ("run_compliance_check", vec!["standard"]),
+        ("investigate_entry", vec!["sequence"]),
+        ("verify_checkpoint", vec!["checkpoint"]),
         ("get_approval_status", vec!["id"]),
         (
             "request_correction",
@@ -501,4 +505,314 @@ fn new_tools_are_advertised_with_required_fields() {
         assert_eq!(tool["inputSchema"]["required"], json!(required), "{name}");
     }
     assert!(tools.iter().any(|t| t["name"] == "query_audit_log"));
+}
+
+// ── reconcile_account / explain_balance ───────────────────────────────────────
+
+#[test]
+fn reconcile_account_recomputes_from_the_journal() {
+    let (dir, ledger) = ledger_with_entries(3);
+    let result = call(
+        &dir,
+        &ledger,
+        Role::Auditor,
+        "reconcile_account",
+        json!({ "account": "CASH" }),
+    );
+    let body = text(&result);
+    assert_eq!(result["isError"], false, "{body}");
+    assert!(body.starts_with("Status: VERIFIED"), "{body}");
+    assert!(body.contains("| Total debits | USD 6.00 |"), "{body}");
+    assert!(body.contains("| Total credits | USD 0.00 |"), "{body}");
+    assert!(body.contains("| Discrepancy | USD 0.00 |"), "{body}");
+}
+
+#[test]
+fn reconcile_account_reports_an_overdraft_as_allowed() {
+    let (dir, ledger) = ledger_with_entries(1);
+    {
+        let mut store = ledger.write().unwrap();
+        let cash = store.all_accounts().find(|a| a.code == "CASH").unwrap().id;
+        let revenue = store.all_accounts().find(|a| a.code == "REV").unwrap().id;
+        let amount = Amount::new(500).unwrap();
+        store
+            .post_entry(
+                JournalEntryBuilder::new("withdrawal", "main")
+                    .debit(revenue, amount, "USD")
+                    .credit(cash, amount, "USD")
+                    .build(),
+            )
+            .unwrap();
+    }
+    let body = text(&call(
+        &dir,
+        &ledger,
+        Role::Auditor,
+        "reconcile_account",
+        json!({ "account": "CASH" }),
+    ));
+    assert!(body.starts_with("Status: VERIFIED"), "{body}");
+    assert!(body.contains("| Running balance | USD -4.00 |"), "{body}");
+    assert!(body.contains("overdrawn"), "{body}");
+}
+
+#[test]
+fn reconcile_account_follows_tenant_scope() {
+    let (dir, ledger) = ledger_with_entries(1);
+    let mut restricted = session(Role::Auditor);
+    restricted.domain_filter = Some("other".into());
+    let result = dispatch_tool(
+        "reconcile_account",
+        &json!({ "account": "CASH" }),
+        &ledger,
+        &restricted,
+        dir.path(),
+    )
+    .unwrap();
+    assert_eq!(result["isError"], true);
+    assert!(text(&result).contains("not found"), "{}", text(&result));
+}
+
+#[test]
+fn explain_balance_lists_recent_lines() {
+    let (dir, ledger) = ledger_with_entries(5);
+    let body = text(&call(
+        &dir,
+        &ledger,
+        Role::Auditor,
+        "explain_balance",
+        json!({ "account": "CASH", "limit": 2 }),
+    ));
+    assert!(body.contains("Total debits:  USD 15.00"), "{body}");
+    assert!(body.contains("Most recent 2 lines"), "{body}");
+    assert!(body.contains("| 4 |") && body.contains("| 5 |"), "{body}");
+    assert!(!body.contains("| 3 |"), "{body}");
+}
+
+#[test]
+fn explain_balance_rejects_a_zero_limit() {
+    let (dir, ledger) = ledger_with_entries(1);
+    let result = dispatch_tool(
+        "explain_balance",
+        &json!({ "account": "CASH", "limit": 0 }),
+        &ledger,
+        &session(Role::Auditor),
+        dir.path(),
+    );
+    assert!(result.is_err());
+}
+
+// ── summarize_period / audit_report / find_policy_violations ─────────────────
+
+/// The whole of time, so the fixture's entries (effective now) are included.
+fn all_time() -> Value {
+    json!({ "from": "2000-01-01", "to": "2999-12-31" })
+}
+
+#[test]
+fn summarize_period_counts_posted_entries() {
+    let (dir, ledger) = ledger_with_entries(3);
+    let result = call(&dir, &ledger, Role::Auditor, "summarize_period", all_time());
+    let body = text(&result);
+    assert_eq!(result["isError"], false, "{body}");
+    assert!(body.starts_with("Status: VERIFIED"), "{body}");
+    assert!(body.contains("| Posted | 3 |"), "{body}");
+    assert!(body.contains("- USD 6.00"), "{body}");
+    assert!(body.contains("sequences 1–3"), "{body}");
+}
+
+#[test]
+fn audit_report_includes_merkle_root_and_sample() {
+    let (dir, ledger) = ledger_with_entries(2);
+    let mut args = all_time();
+    args["tenant"] = json!("Pacific West Bank");
+    let body = text(&call(&dir, &ledger, Role::Auditor, "audit_report", args));
+    assert!(body.contains("Tenant: Pacific West Bank"), "{body}");
+    assert!(body.contains("Merkle root over sequences 1–2:"), "{body}");
+    assert!(
+        body.contains("Hash chain over the whole ledger: VERIFIED"),
+        "{body}"
+    );
+    assert!(body.contains("| 2 | Posted |"), "{body}");
+}
+
+#[test]
+fn period_tools_reject_malformed_or_injected_dates() {
+    let (dir, ledger) = ledger_with_entries(1);
+    for bad in ["2026-01-01' OR '1'='1", "2026/01/01", "yesterday"] {
+        let args = json!({ "from": bad, "to": "2026-12-31" });
+        for tool in ["summarize_period", "audit_report"] {
+            assert!(
+                dispatch_tool(tool, &args, &ledger, &session(Role::Auditor), dir.path()).is_err(),
+                "{tool} accepted {bad:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn find_policy_violations_reports_missing_references() {
+    // None of the fixture's entries has an external_ref.
+    let (dir, ledger) = ledger_with_entries(3);
+    let body = text(&call(
+        &dir,
+        &ledger,
+        Role::Auditor,
+        "find_policy_violations",
+        json!({}),
+    ));
+    assert!(
+        body.starts_with("Status: EXCEPTION — 3 policy findings"),
+        "{body}"
+    );
+    assert!(body.contains("Posted without an external_ref: 3"), "{body}");
+    assert!(body.contains("checked all 3 entries"), "{body}");
+}
+
+#[test]
+fn find_policy_violations_flags_large_lines() {
+    let (dir, ledger) = ledger_with_entries(3);
+    let body = text(&call(
+        &dir,
+        &ledger,
+        Role::Auditor,
+        "find_policy_violations",
+        json!({
+            "large_amount_threshold_minor_units": 250,
+            "check_missing_external_ref": false
+        }),
+    ));
+    assert!(body.contains("Line above 250 minor units: 1"), "{body}");
+    assert!(body.contains("USD 3.00"), "{body}");
+    assert!(
+        body.contains("Posted without an external_ref: not checked"),
+        "{body}"
+    );
+}
+
+// ── investigate_entry / create_checkpoint / verify_checkpoint ────────────────
+
+/// `ledger_with_entries` plus a database signing key, so checkpoints work.
+fn signed_ledger(entries: u64) -> (TempDir, Arc<RwLock<LedgerStore>>) {
+    let (dir, ledger) = ledger_with_entries(entries);
+    drop(ledger);
+    let keys = dir.path().join("keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    std::fs::write(
+        keys.join("db_signing_key.hex"),
+        hex::encode(vledger_crypto::sign::DbSigningKey::generate().to_bytes()),
+    )
+    .unwrap();
+    let store = LedgerStore::open(dir.path()).unwrap();
+    (dir, Arc::new(RwLock::new(store)))
+}
+
+#[test]
+fn investigate_entry_returns_labelled_findings() {
+    let (dir, ledger) = ledger_with_entries(4);
+    let result = call(
+        &dir,
+        &ledger,
+        Role::Auditor,
+        "investigate_entry",
+        json!({ "sequence": 2 }),
+    );
+    let body = text(&result);
+    assert_eq!(result["isError"], false, "{body}");
+    assert!(body.starts_with("Status: VERIFIED"), "{body}");
+    for section in ["### Verified", "### Unverified", "### Informational"] {
+        assert!(body.contains(section), "{section}: {body}");
+    }
+    assert!(!body.contains("### Exceptions"), "{body}");
+    assert!(body.contains("| Reconciliation of CASH |"), "{body}");
+    assert!(body.contains("| Merkle inclusion |"), "{body}");
+    assert!(body.contains("| External anchor |"), "{body}");
+}
+
+#[test]
+fn checkpoint_round_trip_through_tools() {
+    let (dir, ledger) = signed_ledger(2);
+    let created = text(&call(
+        &dir,
+        &ledger,
+        Role::Auditor,
+        "create_checkpoint",
+        json!({}),
+    ));
+    let json_start = created.find('{').unwrap();
+    let checkpoint: Value = serde_json::from_str(&created[json_start..]).unwrap();
+    let pubkey = checkpoint["signing_pubkey"].as_str().unwrap().to_string();
+
+    let verified = call(
+        &dir,
+        &ledger,
+        Role::Auditor,
+        "verify_checkpoint",
+        json!({ "checkpoint": checkpoint, "trusted_pubkey": pubkey }),
+    );
+    let body = text(&verified);
+    assert_eq!(verified["isError"], false, "{body}");
+    assert!(body.starts_with("Status: VERIFIED"), "{body}");
+    assert!(body.contains("Signed by the trusted key: yes"), "{body}");
+
+    // The same checkpoint passed as a JSON string, and through investigate_entry.
+    let body = text(&call(
+        &dir,
+        &ledger,
+        Role::Auditor,
+        "investigate_entry",
+        json!({ "sequence": 1, "checkpoint": checkpoint.to_string(), "trusted_pubkey": pubkey }),
+    ));
+    assert!(body.contains("| External anchor (checkpoint) |"), "{body}");
+    assert!(body.contains("still extends the checkpoint"), "{body}");
+
+    let mut edited = checkpoint.clone();
+    edited["sequence"] = json!(1);
+    let rejected = call(
+        &dir,
+        &ledger,
+        Role::Auditor,
+        "verify_checkpoint",
+        json!({ "checkpoint": edited }),
+    );
+    assert_eq!(rejected["isError"], true);
+    assert!(
+        text(&rejected).contains("Signature valid: NO"),
+        "{}",
+        text(&rejected)
+    );
+}
+
+#[test]
+fn checkpoint_tools_refuse_operators_and_bad_input() {
+    let (dir, ledger) = signed_ledger(1);
+    let refused = call(
+        &dir,
+        &ledger,
+        Role::Operator,
+        "create_checkpoint",
+        json!({}),
+    );
+    assert_eq!(refused["isError"], true);
+    assert!(
+        text(&refused).contains("admin or auditor"),
+        "{}",
+        text(&refused)
+    );
+    let missing = dispatch_tool(
+        "verify_checkpoint",
+        &json!({}),
+        &ledger,
+        &session(Role::Auditor),
+        dir.path(),
+    );
+    assert!(missing.is_err());
+    let garbage = dispatch_tool(
+        "verify_checkpoint",
+        &json!({ "checkpoint": "not json" }),
+        &ledger,
+        &session(Role::Auditor),
+        dir.path(),
+    );
+    assert!(garbage.is_err());
 }
