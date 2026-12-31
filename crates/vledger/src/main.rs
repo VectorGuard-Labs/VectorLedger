@@ -777,16 +777,44 @@ enum CheckpointAction {
         /// Output file. Default: ./vledger-checkpoint-<sequence>.json
         #[arg(short, long)]
         output: Option<PathBuf>,
+        #[command(flatten)]
+        conn: CheckpointConnArgs,
     },
     /// Check that the ledger still extends a checkpoint. Exits non-zero if not.
     Verify {
-        /// Checkpoint file from `vledger checkpoint create`.
-        #[arg(short = 'f', long)]
-        file: PathBuf,
+        /// Checkpoint file, normally your off-system copy.
+        #[arg(short = 'f', long, conflicts_with = "stored")]
+        file: Option<PathBuf>,
+        /// A checkpoint stored on the server instead: `latest` or a sequence.
+        /// Shows consistency only; it is not an external anchor.
+        #[arg(long)]
+        stored: Option<String>,
         /// Hex public key you trust to have signed it (recommended).
         #[arg(long)]
         trusted_pubkey: Option<String>,
+        #[command(flatten)]
+        conn: CheckpointConnArgs,
     },
+}
+
+/// How `vledger checkpoint` reaches a running server.
+#[derive(clap::Args)]
+struct CheckpointConnArgs {
+    /// Running server to use. Default: 127.0.0.1:5433 when `vledger start`
+    /// holds this data directory, otherwise open the data directory directly.
+    #[arg(long)]
+    server: Option<String>,
+    /// PEM CA certificate for non-loopback --server addresses.
+    #[arg(long)]
+    ca_cert: Option<String>,
+    /// Unrestricted admin or auditor to log in as (falls back to
+    /// VLEDGER_CLI_USER). Only used with a running server.
+    #[arg(short, long)]
+    username: Option<String>,
+    /// File holding that user's password, for unattended runs such as the
+    /// systemd timer. Otherwise VLEDGER_CLI_PASSWORD or a prompt.
+    #[arg(long)]
+    password_file: Option<PathBuf>,
 }
 
 /// Sub-actions for `vledger user`.
@@ -1173,13 +1201,32 @@ async fn main() -> Result<()> {
         } => cmd_audit_proof(&cli.data_dir, &commitment, sequence, output.as_deref()).await,
         Commands::VerifyAuditPackage { file } => cmd_verify_audit_package(&file).await,
         Commands::Checkpoint { action } => match action {
-            CheckpointAction::Create { output } => {
-                checkpoint_cmd::create(&cli.data_dir, output.as_deref())
+            CheckpointAction::Create { output, conn } => {
+                let remote = checkpoint_remote(&cli.data_dir, conn)?;
+                checkpoint_cmd::create(&cli.data_dir, output.as_deref(), remote.as_ref()).await
             }
             CheckpointAction::Verify {
                 file,
+                stored,
                 trusted_pubkey,
-            } => checkpoint_cmd::verify(&cli.data_dir, &file, trusted_pubkey.as_deref()),
+                conn,
+            } => {
+                let target = match (file, stored) {
+                    (Some(file), _) => checkpoint_cmd::Target::File(file),
+                    (None, Some(which)) => checkpoint_cmd::Target::Stored(which),
+                    (None, None) => anyhow::bail!(
+                        "Give --file <checkpoint.json> (your off-system copy) or --stored latest."
+                    ),
+                };
+                let remote = checkpoint_remote(&cli.data_dir, conn)?;
+                checkpoint_cmd::verify(
+                    &cli.data_dir,
+                    &target,
+                    trusted_pubkey.as_deref(),
+                    remote.as_ref(),
+                )
+                .await
+            }
         },
         Commands::Seed {
             entries,
@@ -1455,6 +1502,12 @@ async fn cmd_init(
         println!("    {d}");
     }
     println!("\n  Master key source stored in: keys/key_source.json");
+    println!("  Full signing public key: {pubkey_hex}");
+    println!("\n  Next: set up checkpoint shipping. A daily signed checkpoint, stored outside");
+    println!("  this system, is what proves later that the ledger's history was not rewritten.");
+    println!("  Record the public key above with your auditor, then install the");
+    println!("  vledger-checkpoint timer (deploy/systemd/README.md) or run");
+    println!("  `vledger checkpoint create` on a schedule and copy each file off this machine.");
     Ok(())
 }
 
@@ -6908,6 +6961,49 @@ impl McpTask {
                 .await
         }
     }
+}
+
+/// The running server `vledger checkpoint` should use, with credentials, or
+/// `None` to open the data directory directly.
+///
+/// Without `--server`, the server is used only when `data_dir` is locked by
+/// a running `vledger start`, so a checkpoint is never taken of a different
+/// ledger that happens to listen on the default port.
+fn checkpoint_remote(
+    data_dir: &std::path::Path,
+    conn: CheckpointConnArgs,
+) -> Result<Option<checkpoint_cmd::Remote>> {
+    if conn.server.is_none() && !data_dir.join("wal").exists() {
+        anyhow::bail!(
+            "No ledger at {} — run `vledger init`, or pass --data-dir.",
+            data_dir.display()
+        );
+    }
+    let addr = match conn.server {
+        Some(addr) => addr,
+        None if vledger_ledger::DataDirLock::acquire(data_dir).is_ok() => return Ok(None),
+        None => detect_local_server().with_context(|| {
+            format!(
+                "{} is in use by another process, but no server answers on \
+                 127.0.0.1:5433. Pass --server <host:port>, or stop the other process.",
+                data_dir.display()
+            )
+        })?,
+    };
+    let username = resolve_username(conn.username.as_deref());
+    let password = match &conn.password_file {
+        Some(path) => std::fs::read_to_string(path)
+            .with_context(|| format!("Could not read password file {}", path.display()))?
+            .trim_end_matches(['\r', '\n'])
+            .to_string(),
+        None => resolve_password(None),
+    };
+    Ok(Some(checkpoint_cmd::Remote {
+        addr,
+        ca_cert: conn.ca_cert,
+        username,
+        password,
+    }))
 }
 
 fn detect_local_server() -> Option<String> {

@@ -688,11 +688,18 @@ async fn execute_evidence(
         }
         EvidenceCommand::VerifyCheckpoint {
             checkpoint,
+            stored_checkpoint,
             trusted_pubkey,
         } => {
             let guard = shared.ledger.read().await;
-            investigation::verify_checkpoint(&guard, &actor, &checkpoint, trusted_pubkey.as_deref())
-                .and_then(|result| Ok(serde_json::to_value(result)?))
+            investigation::verify_checkpoint_request(
+                &guard,
+                &actor,
+                checkpoint.as_ref(),
+                stored_checkpoint.as_deref(),
+                trusted_pubkey.as_deref(),
+            )
+            .and_then(|result| Ok(serde_json::to_value(result)?))
         }
         EvidenceCommand::ComplianceCheck { standard, from, to } => {
             run_on_data_dir(shared, move |dir| {

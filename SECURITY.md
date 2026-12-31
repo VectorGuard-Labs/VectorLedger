@@ -587,7 +587,7 @@ VectorLedger is designed to be **tamper-detectable even by internal privileged a
 - Prevent server startup by writing a WAL record with a crafted `payload_len` — the server would detect this as a torn write and stop recovery (the OOM vector was fixed in v1.0.32).
 - The chain break would be immediately detectable by `VERIFY_CHAIN()`.
 
-A privileged attacker **cannot** silently modify historical data without leaving a detectable chain break — provided that checkpoints are independently recorded and protected. `vledger checkpoint create` (or the `create_checkpoint` MCP tool) signs the newest sequence and chain hash with the database key; store the file outside this system, and `vledger checkpoint verify --trusted-pubkey <hex>` later detects a rewritten history even if the attacker also recomputed every hash. A checkpoint kept only on the server proves nothing against an attacker with write access to it.
+A privileged attacker **cannot** silently modify historical data without leaving a detectable chain break — provided that checkpoints are independently recorded and protected. `vledger checkpoint create` (or the `create_checkpoint` MCP tool) signs the newest sequence and chain hash with the database key; store the file outside this system (the `vledger-checkpoint` systemd timer does this daily through a client-configured ship script), and `vledger checkpoint verify --file <off-system copy> --trusted-pubkey <hex>` later detects a rewritten history even if the attacker also recomputed every hash. The copies the server keeps in `<data_dir>/checkpoints` show consistency only. A checkpoint kept only on the server proves nothing against an attacker with write access to it.
 
 ### What VectorLedger Does Not Prevent
 
@@ -617,15 +617,15 @@ Every release is:
 2. Accompanied by a SHA-256 checksums file (`vledger-<version>-checksums.txt`) covering every archive and the SBOM
 3. Accompanied by a CycloneDX SBOM (`vledger-<version>-sbom.cdx.json`)
 
-v2.4.5 was built and uploaded by the maintainer, not by the GitHub Actions release workflow, and is **not** cosign-signed. The workflow in `.github/workflows/release.yml` adds keyless cosign signatures (`.sig` / `.sig.pem`) for the checksums file and SBOM; it is currently disabled. A release has signatures only if those files are listed on its release page.
+v2.5.0 was built and uploaded by the maintainer, not by the GitHub Actions release workflow, and is **not** cosign-signed. The workflow in `.github/workflows/release.yml` adds keyless cosign signatures (`.sig` / `.sig.pem`) for the checksums file and SBOM; it is currently disabled. A release has signatures only if those files are listed on its release page.
 
 **Verify a release:**
 ```bash
 # Linux — checks the archives you downloaded; the others are skipped
-sha256sum -c --ignore-missing vledger-v2.4.5-checksums.txt
+sha256sum -c --ignore-missing vledger-v2.5.0-checksums.txt
 
 # macOS
-shasum -a 256 -c --ignore-missing vledger-v2.4.5-checksums.txt
+shasum -a 256 -c --ignore-missing vledger-v2.5.0-checksums.txt
 ```
 
 Each line must end in `OK`. Download the checksums file from the release page over HTTPS. Inspect the SBOM with a scanner such as Grype or OSV-Scanner before deployment.

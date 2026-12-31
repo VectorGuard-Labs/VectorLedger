@@ -58,7 +58,8 @@ enum Request {
     Investigate(InvestigationQuery),
     CreateCheckpoint,
     VerifyCheckpoint {
-        checkpoint: Checkpoint,
+        checkpoint: Option<Checkpoint>,
+        stored: Option<String>,
         trusted_pubkey: Option<String>,
     },
     Compliance {
@@ -120,12 +121,13 @@ fn parse(tool: &str, args: &Value) -> Result<Request> {
                 .unwrap_or(investigation::DEFAULT_PROOF_RADIUS),
             verify_full_chain: args["verify_full_chain"].as_bool().unwrap_or(false),
             checkpoint: optional_checkpoint(args)?,
+            stored_checkpoint: stored_checkpoint_arg(args)?,
             trusted_pubkey: args["trusted_pubkey"].as_str().map(str::to_string),
         })),
         "create_checkpoint" => Ok(Request::CreateCheckpoint),
         "verify_checkpoint" => Ok(Request::VerifyCheckpoint {
-            checkpoint: optional_checkpoint(args)?
-                .context("'checkpoint' is required: the JSON object create_checkpoint returned")?,
+            checkpoint: optional_checkpoint(args)?,
+            stored: stored_checkpoint_arg(args)?,
             trusted_pubkey: args["trusted_pubkey"].as_str().map(str::to_string),
         }),
         "run_compliance_check" => Ok(Request::Compliance {
@@ -211,13 +213,20 @@ pub(crate) fn direct(
         }
         Request::VerifyCheckpoint {
             checkpoint,
+            stored,
             trusted_pubkey,
         } => {
             let store = ledger
                 .read()
                 .map_err(|_| anyhow::anyhow!("Ledger lock poisoned"))?;
-            investigation::verify_checkpoint(&store, &actor, &checkpoint, trusted_pubkey.as_deref())
-                .map(|result| render_checkpoint_verification(&result))
+            investigation::verify_checkpoint_request(
+                &store,
+                &actor,
+                checkpoint.as_ref(),
+                stored.as_deref(),
+                trusted_pubkey.as_deref(),
+            )
+            .map(|result| render_checkpoint_verification(&result))
         }
         Request::Compliance { standard, from, to } => {
             evidence::compliance_check(data_dir, &actor, &standard, from, to)
@@ -267,9 +276,11 @@ pub(crate) async fn network(tool: &str, args: &Value, conn: &NetworkConnection) 
         Request::CreateCheckpoint => json!({ "op": "create_checkpoint" }),
         Request::VerifyCheckpoint {
             checkpoint,
+            stored,
             trusted_pubkey,
         } => json!({
-            "op": "verify_checkpoint", "checkpoint": checkpoint, "trusted_pubkey": trusted_pubkey
+            "op": "verify_checkpoint", "checkpoint": checkpoint,
+            "stored_checkpoint": stored, "trusted_pubkey": trusted_pubkey
         }),
         Request::Compliance { standard, from, to } => {
             json!({ "op": "compliance_check", "standard": standard, "from": from, "to": to })
@@ -320,6 +331,18 @@ fn period_query(args: &Value, verify_full_chain: bool) -> Result<PeriodQuery> {
         domain: args["domain"].as_str().unwrap_or("main").to_string(),
         verify_full_chain,
     })
+}
+
+/// `stored_checkpoint` as `latest` or a sequence, accepting a JSON number.
+fn stored_checkpoint_arg(args: &Value) -> Result<Option<String>> {
+    match &args["stored_checkpoint"] {
+        Value::Null => Ok(None),
+        Value::String(which) => Ok(Some(which.clone())),
+        Value::Number(n) if n.is_u64() => Ok(Some(n.to_string())),
+        other => anyhow::bail!(
+            "'stored_checkpoint' must be \"latest\" or a sequence number, got {other}"
+        ),
+    }
 }
 
 fn optional_checkpoint(args: &Value) -> Result<Option<Checkpoint>> {
@@ -803,11 +826,11 @@ fn render_checkpoint(checkpoint: &Checkpoint) -> Value {
     let package = serde_json::to_string_pretty(checkpoint).unwrap_or_default();
     let text = format!(
         "Status: VERIFIED — checkpoint signed at entry #{seq}\n\n\
-         Give this JSON to the user and ask them to store it outside this system (for \
-         example with the auditor, in a ticket, or in email). A checkpoint kept only on this \
-         server proves nothing, because whoever can rewrite the ledger can rewrite the file \
-         too. Later, pass it to verify_checkpoint or investigate_entry with the signing \
-         public key as trusted_pubkey.\n\n{package}\n",
+         A copy is stored on this server, so verify_checkpoint and investigate_entry can use \
+         it with stored_checkpoint=\"latest\" or {seq}. That copy only shows consistency. \
+         For an external anchor, give this JSON to the user and ask them to store it outside \
+         this system (with the auditor, in a ticket, or in email) together with the signing \
+         public key.\n\n{package}\n",
         seq = checkpoint.sequence
     );
     json!({ "content": [{ "type": "text", "text": text }], "isError": false })
@@ -826,9 +849,15 @@ fn render_checkpoint_verification(result: &CheckpointVerification) -> Value {
         Some(v) => yes_no(v),
         None => none,
     };
+    let source = if result.stored_on_server {
+        "stored on this server (consistency check, not an external anchor)"
+    } else {
+        "supplied by the caller"
+    };
     let text = format!(
         "Status: {status}\n\n\
          Checkpoint: entry #{seq}, chain hash {hash}, created {created}\n\
+         Source: {source}\n\
          - Signature valid: {sig}\n\
          - Signed by the trusted key: {trusted}\n\
          - Signed by the ledger's current key: {ledger}\n\

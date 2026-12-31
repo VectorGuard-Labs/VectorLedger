@@ -1,0 +1,26 @@
+[Unit]
+Description=Sign a VectorLedger checkpoint and ship it off this machine
+Documentation=file:///opt/vledger/OPERATIONS.md
+After=vledger.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=vledger
+Group=vledger
+StateDirectory=vledger-checkpoints
+StateDirectoryMode=0750
+# Signs through the running server as the `checkpoint` auditor account, then
+# hands the file to /etc/vledger/ship-checkpoint. A failure in either step
+# fails the unit, so `systemctl --failed` shows a checkpoint that was not
+# shipped.
+ExecStart=/bin/sh -c 'out="$STATE_DIRECTORY/checkpoint-$(date -u +%%Y%%m%%dT%%H%%M%%SZ).json" && \
+  /opt/vledger/bin/vledger --data-dir /opt/vledger/data checkpoint create \
+    --username checkpoint --password-file /etc/vledger/checkpoint-password --output "$out" && \
+  exec /etc/vledger/ship-checkpoint "$out"'
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/vledger/data

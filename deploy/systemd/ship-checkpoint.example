@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# /etc/vledger/ship-checkpoint — copy a signed checkpoint off this machine.
+#
+# vledger-checkpoint.service runs this with the checkpoint file as $1 after
+# each daily checkpoint. Exit non-zero if the copy fails: the unit then fails
+# and the missed checkpoint shows up in `systemctl --failed`.
+#
+# The destination must be somewhere the ledger's operators cannot rewrite:
+# a bucket with object lock, the auditor's inbox, a ticketing system, or a
+# host run by a different team. Uncomment one option and remove the exit.
+set -euo pipefail
+
+file="$1"
+
+# Option A: S3 bucket with Object Lock (compliance mode) enabled.
+# aws s3 cp "$file" "s3://example-ledger-checkpoints/$(basename "$file")"
+
+# Option B: email the auditor (needs a configured MTA).
+# mail -s "VectorLedger checkpoint $(basename "$file")" auditor@example.com < "$file"
+
+# Option C: copy to a host run by another team.
+# scp -q "$file" checkpoints@archive.example.com:incoming/
+
+echo "ship-checkpoint: no destination configured; edit /etc/vledger/ship-checkpoint" >&2
+echo "checkpoint left at $file" >&2
+exit 1

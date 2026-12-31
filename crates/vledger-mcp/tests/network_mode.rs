@@ -309,6 +309,21 @@ async fn evidence_tools_work_in_network_mode() {
         "{text}"
     );
 
+    let (text, is_error) = audrey.call("verify_checkpoint", json!({})).await;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("Source: stored on this server"), "{text}");
+    let (text, is_error) = audrey
+        .call(
+            "investigate_entry",
+            json!({ "sequence": 1, "stored_checkpoint": "latest" }),
+        )
+        .await;
+    assert!(!is_error, "{text}");
+    assert!(
+        text.contains("| Consistency with stored checkpoint |"),
+        "{text}"
+    );
+
     let (text, is_error) = audrey.call("verify_chain", json!({})).await;
     assert!(!is_error, "{text}");
     assert!(text.contains("Status: VERIFIED"), "{text}");

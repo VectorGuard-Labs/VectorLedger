@@ -1929,6 +1929,12 @@ impl LedgerStore {
         self.tx_manager.signing_public_key()
     }
 
+    /// The data directory this store was opened from (`None` for in-memory
+    /// stores).
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
+    }
+
     /// Sequence of the newest entry, or `None` for an empty ledger.
     ///
     /// # Errors

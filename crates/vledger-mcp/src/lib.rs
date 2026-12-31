@@ -315,15 +315,18 @@ why, call explain_balance.
 → Call verify_entry(sequence=N), then get_entry_status(sequence=N)
 
 "Audit / investigate entry #N"
-→ Call investigate_entry(sequence=N) once (pass the user's checkpoint if they have one).
+→ Call investigate_entry(sequence=N) once. To include a checkpoint, pass
+  stored_checkpoint="latest" (or the sequence the user names). Only pass a checkpoint
+  object if the user gave you one; never retype hashes or signatures yourself.
   Report its findings grouped by status, keeping each finding's status and source exactly as
   returned. Do not call the individual integrity or reconciliation tools to redo its checks.
   Do not call a tool again with the same arguments; reuse the result you already have.
 
 "Can we prove the ledger was not rewritten?" / "Anchor the ledger"
 → create_checkpoint() now and tell the user to store the JSON outside this system; later,
-  verify_checkpoint(checkpoint, trusted_pubkey). Without a checkpoint, say that nothing
-  outside the ledger confirms its history (UNVERIFIED).
+  verify_checkpoint() checks the latest stored one. A stored checkpoint shows consistency
+  only: the external anchor stays UNVERIFIED until a person compares the chain hash with
+  their off-system copy. Say so; never call a stored checkpoint an external anchor.
 
 "Prove to the auditor that entry #N is in the committed set X–Y"
 → Call merkle_root(from_seq=X, to_seq=Y), then get_inclusion_proof(sequence=N, from_seq=X, to_seq=Y)
@@ -618,7 +621,8 @@ pub fn tool_list() -> Value {
                         "sequence":          { "type": "integer", "description": "Entry to investigate." },
                         "proof_radius":      { "type": "integer", "description": "Entries on each side covered by the proof and range chain check (default 25)." },
                         "verify_full_chain": { "type": "boolean", "description": "Also verify the whole ledger's hash chain; slower on large ledgers (default false)." },
-                        "checkpoint":        { "type": "object",  "description": "A checkpoint JSON object from create_checkpoint, to anchor the history (needs an unrestricted admin or auditor)." },
+                        "checkpoint":        { "type": "object",  "description": "A checkpoint JSON object the user supplied, to anchor the history (needs an unrestricted admin or auditor)." },
+                        "stored_checkpoint": { "type": ["string", "integer"], "description": "Use a checkpoint stored on this server instead: \"latest\" or its sequence. Prefer this over copying checkpoint JSON." },
                         "trusted_pubkey":    { "type": "string",  "description": "Hex public key the auditor trusts for the checkpoint." }
                     },
                     "required": ["sequence"]
@@ -635,17 +639,18 @@ pub fn tool_list() -> Value {
             },
             {
                 "name": "verify_checkpoint",
-                "description": "Check that the ledger still extends a checkpoint from \
-                                create_checkpoint: the signature is valid, the ledger has the recorded \
-                                chain hash at that sequence, and the history up to it verifies. \
-                                Returns a Status line. Requires an unrestricted admin or auditor.",
+                "description": "Check that the ledger still extends a checkpoint: the signature is \
+                                valid, the ledger has the recorded chain hash at that sequence, and \
+                                the history up to it verifies. With no arguments it checks the latest \
+                                checkpoint stored on this server. Returns a Status line. Requires an \
+                                unrestricted admin or auditor.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "checkpoint":     { "type": "object", "description": "The checkpoint JSON object." },
-                        "trusted_pubkey": { "type": "string", "description": "Hex public key the auditor trusts (recommended)." }
-                    },
-                    "required": ["checkpoint"]
+                        "stored_checkpoint": { "type": ["string", "integer"], "description": "\"latest\" (default) or the sequence of a checkpoint stored on this server." },
+                        "checkpoint":        { "type": "object", "description": "A checkpoint JSON object the user supplied, instead of a stored one." },
+                        "trusted_pubkey":    { "type": "string", "description": "Hex public key the auditor trusts (recommended)." }
+                    }
                 }
             },
             {

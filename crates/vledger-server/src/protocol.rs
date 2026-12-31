@@ -96,8 +96,14 @@ pub enum EvidenceCommand {
     /// Sign a checkpoint at the newest entry (admin/auditor, unrestricted).
     CreateCheckpoint,
     /// Check the ledger against a checkpoint (admin/auditor, unrestricted).
+    /// `checkpoint` is a caller-supplied checkpoint; otherwise
+    /// `stored_checkpoint` (`latest` or a sequence) names one stored on the
+    /// server, defaulting to the latest.
     VerifyCheckpoint {
-        checkpoint: crate::investigation::Checkpoint,
+        #[serde(default)]
+        checkpoint: Option<crate::investigation::Checkpoint>,
+        #[serde(default)]
+        stored_checkpoint: Option<String>,
         #[serde(default)]
         trusted_pubkey: Option<String>,
     },

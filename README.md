@@ -4,7 +4,7 @@
 
 VectorLedger is a purpose-built, append-only financial ledger written entirely in Rust. Every journal entry is linked by a tamper-evident BLAKE3 hash chain, every page of data is encrypted at rest with AES-256-GCM, and every query result can carry a cryptographic Merkle proof proving the returned data has not been modified since it was written. Historical tampering is **cryptographically detectable** — any modification to a past record invalidates every hash in the chain from that point forward.
 
-Built by [VectorGuard Labs](https://vectorguardlabs.com) · **Version 2.4.5** · License: BUSL-1.1
+Built by [VectorGuard Labs](https://vectorguardlabs.com) · **Version 2.5.0** · License: BUSL-1.1
 
 ---
 
@@ -180,16 +180,16 @@ irm https://raw.githubusercontent.com/VectorGuard-Labs/VectorLedger/main/install
 
 ### Option 2 — Download a release binary
 
-Pre-built binaries for v2.4.5 are available on the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v2.4.5):
+Pre-built binaries for v2.5.0 are available on the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v2.5.0):
 
 | Platform | Filename | wget |
 |---|---|---|
-| Linux x86_64 (glibc) | `vledger-v2.4.5-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.5/vledger-v2.4.5-linux-x86_64.tar.gz` |
-| Linux x86_64 **musl** (fully static) | `vledger-v2.4.5-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.5/vledger-v2.4.5-linux-x86_64-musl.tar.gz` |
-| Linux ARM64 (glibc) | `vledger-v2.4.5-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.5/vledger-v2.4.5-linux-aarch64.tar.gz` |
-| Linux ARM64 **musl** (fully static) | `vledger-v2.4.5-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.5/vledger-v2.4.5-linux-aarch64-musl.tar.gz` |
-| macOS x86_64 | `vledger-v2.4.5-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.5/vledger-v2.4.5-macos-x86_64.tar.gz` |
-| macOS ARM64 (Apple Silicon) | `vledger-v2.4.5-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.5/vledger-v2.4.5-macos-aarch64.tar.gz` |
+| Linux x86_64 (glibc) | `vledger-v2.5.0-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.0/vledger-v2.5.0-linux-x86_64.tar.gz` |
+| Linux x86_64 **musl** (fully static) | `vledger-v2.5.0-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.0/vledger-v2.5.0-linux-x86_64-musl.tar.gz` |
+| Linux ARM64 (glibc) | `vledger-v2.5.0-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.0/vledger-v2.5.0-linux-aarch64.tar.gz` |
+| Linux ARM64 **musl** (fully static) | `vledger-v2.5.0-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.0/vledger-v2.5.0-linux-aarch64-musl.tar.gz` |
+| macOS x86_64 | `vledger-v2.5.0-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.0/vledger-v2.5.0-macos-x86_64.tar.gz` |
+| macOS ARM64 (Apple Silicon) | `vledger-v2.5.0-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.0/vledger-v2.5.0-macos-aarch64.tar.gz` |
 
 > **musl builds** (`*-musl`) are fully statically linked — no glibc dependency. Use them for Alpine Linux, distroless containers, or any system with an older or non-standard libc.
 
@@ -197,13 +197,13 @@ Each release is accompanied by a checksums file and a CycloneDX SBOM. Verify bef
 
 ```bash
 # Linux — checks the archives you downloaded; the others are skipped
-sha256sum -c --ignore-missing vledger-v2.4.5-checksums.txt
+sha256sum -c --ignore-missing vledger-v2.5.0-checksums.txt
 
 # macOS
-shasum -a 256 -c --ignore-missing vledger-v2.4.5-checksums.txt
+shasum -a 256 -c --ignore-missing vledger-v2.5.0-checksums.txt
 ```
 
-Each line must end in `OK`. Download the checksums file from the release page over HTTPS. v2.4.5 is published with SHA-256 checksums and a CycloneDX SBOM; it has no cosign signatures, so there are no `.sig` files to verify.
+Each line must end in `OK`. Download the checksums file from the release page over HTTPS. v2.5.0 is published with SHA-256 checksums and a CycloneDX SBOM; it has no cosign signatures, so there are no `.sig` files to verify.
 
 ### Option 3 — Build from source
 
@@ -650,7 +650,7 @@ See [OPERATIONS.md § Local AI Agent (Ollama)](OPERATIONS.md#local-ai-agent-olla
 
 ```bash
 curl http://127.0.0.1:3000/health
-# {"ok":true,"service":"vledger-mcp","version":"2.4.5","tools":24,
+# {"ok":true,"service":"vledger-mcp","version":"2.5.0","tools":24,
 #  "agent_queries_used":3,"agent_query_counter_verified":true,"agent_queries_limit":100,
 #  "agent_queries_remaining":97,"active_sessions":1,"session_timeout_secs":1800,
 #  "session_max_age_secs":7200}
@@ -673,7 +673,7 @@ curl http://127.0.0.1:3000/health
 | `get_inclusion_proof` | Integrity | Merkle inclusion proof that an entry belongs to a sequence range, with the exact BLAKE3 leaf and node rules, verifiable offline against the `merkle_root` result |
 | `investigate_entry` | Integrity | Evidence engine: gathers and cross-checks everything about one entry and returns findings labelled VERIFIED / EXCEPTION / UNVERIFIED / INFORMATIONAL with their source |
 | `create_checkpoint` | Integrity | Signs a checkpoint (newest sequence and chain hash) to keep outside the system |
-| `verify_checkpoint` | Integrity | Checks that the ledger still extends a checkpoint |
+| `verify_checkpoint` | Integrity | Checks that the ledger still extends a checkpoint: one the user supplies, or one stored on the server (`stored_checkpoint`, default `latest`) |
 | `explain_balance` | Reasoning | Why is an account at its current balance? Totals from the full journal, the reconciliation result, and the most recent lines |
 | `reconcile_account` | Reasoning | Recomputes the balance from every journal entry with the same rules as `vledger reconcile`; reports `Status: VERIFIED` or `EXCEPTION` with the exact difference |
 | `find_policy_violations` | Reasoning | Large transactions, pending-too-long, missing external refs, failed entries |
@@ -923,6 +923,13 @@ vledger-bench \
 ---
 
 ## Changelog
+
+### v2.5.0
+
+- **`vledger checkpoint` works while the server runs:** when `vledger start` holds the data directory, `create` and `verify` ask it to do the work over TLS (log in as an unrestricted admin or auditor), so checkpoints need no downtime. `--server` targets another address; `--password-file` supports unattended runs. The server is used only when this data directory is in use or `--server` is given, never just because something listens on the default port.
+- **Daily shipped checkpoints:** `deploy/systemd/vledger-checkpoint.service` and `.timer` sign a checkpoint every day and pass it to `/etc/vledger/ship-checkpoint`, which copies it off the machine (`ship-checkpoint.example` shows S3 Object Lock, email, and scp). The example fails until a destination is configured, and a failed copy fails the unit, so a checkpoint that was not shipped shows in `systemctl --failed`.
+- **Stored checkpoints:** every checkpoint the server signs is kept in `<data_dir>/checkpoints/checkpoint-<sequence>.json`. `verify_checkpoint` (default: the latest), `investigate_entry`, and `vledger checkpoint verify --stored` accept `"latest"` or a sequence, so agents never copy hashes or signatures. A stored copy is reported as consistency only; the external anchor stays UNVERIFIED until a person compares it with an off-system copy.
+- **Onboarding:** `vledger init` prints the full signing public key and a reminder to set up checkpoint shipping. The production checklist in OPERATIONS.md has a tamper-evidence section.
 
 ### v2.4.5
 

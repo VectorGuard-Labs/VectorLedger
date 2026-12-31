@@ -1,6 +1,6 @@
 # VectorLedger — Production Operations Runbook
 
-**Version:** 2.4.5  
+**Version:** 2.5.0  
 **Audience:** System administrators and on-call engineers responsible for deployed VectorLedger instances.
 
 This is the operator bible for VectorLedger. Read it end-to-end before going to production.
@@ -112,29 +112,29 @@ irm https://raw.githubusercontent.com/VectorGuard-Labs/VectorLedger/main/install
 
 ### Install from Release Binary
 
-Download from the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v2.4.5):
+Download from the [GitHub Releases page](https://github.com/VectorGuard-Labs/VectorLedger/releases/tag/v2.5.0):
 
 | Platform | Filename | wget |
 |---|---|---|
-| Linux x86_64 (glibc) | `vledger-v2.4.5-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.5/vledger-v2.4.5-linux-x86_64.tar.gz` |
-| Linux x86_64 **musl** (fully static) | `vledger-v2.4.5-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.5/vledger-v2.4.5-linux-x86_64-musl.tar.gz` |
-| Linux ARM64 (glibc) | `vledger-v2.4.5-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.5/vledger-v2.4.5-linux-aarch64.tar.gz` |
-| Linux ARM64 **musl** (fully static) | `vledger-v2.4.5-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.5/vledger-v2.4.5-linux-aarch64-musl.tar.gz` |
-| macOS x86_64 | `vledger-v2.4.5-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.5/vledger-v2.4.5-macos-x86_64.tar.gz` |
-| macOS ARM64 (Apple Silicon) | `vledger-v2.4.5-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.4.5/vledger-v2.4.5-macos-aarch64.tar.gz` |
+| Linux x86_64 (glibc) | `vledger-v2.5.0-linux-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.0/vledger-v2.5.0-linux-x86_64.tar.gz` |
+| Linux x86_64 **musl** (fully static) | `vledger-v2.5.0-linux-x86_64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.0/vledger-v2.5.0-linux-x86_64-musl.tar.gz` |
+| Linux ARM64 (glibc) | `vledger-v2.5.0-linux-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.0/vledger-v2.5.0-linux-aarch64.tar.gz` |
+| Linux ARM64 **musl** (fully static) | `vledger-v2.5.0-linux-aarch64-musl.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.0/vledger-v2.5.0-linux-aarch64-musl.tar.gz` |
+| macOS x86_64 | `vledger-v2.5.0-macos-x86_64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.0/vledger-v2.5.0-macos-x86_64.tar.gz` |
+| macOS ARM64 (Apple Silicon) | `vledger-v2.5.0-macos-aarch64.tar.gz` | `wget https://github.com/VectorGuard-Labs/VectorLedger/releases/download/v2.5.0/vledger-v2.5.0-macos-aarch64.tar.gz` |
 
 > **musl builds:** The `*-musl` binaries are fully statically linked — they have no dependency on glibc and run on any Linux distribution, including Alpine, distroless containers, and systems with older glibc versions. Use them for containerised deployments.
 
 **Verify before deploying:**
 ```bash
 # Linux — checks the archives you downloaded; the others are skipped
-sha256sum -c --ignore-missing vledger-v2.4.5-checksums.txt
+sha256sum -c --ignore-missing vledger-v2.5.0-checksums.txt
 
 # macOS
-shasum -a 256 -c --ignore-missing vledger-v2.4.5-checksums.txt
+shasum -a 256 -c --ignore-missing vledger-v2.5.0-checksums.txt
 ```
 
-Each line must end in `OK`. Download the checksums file from the release page over HTTPS. v2.4.5 is published with SHA-256 checksums and a CycloneDX SBOM; it has no cosign signatures, so there are no `.sig` files to verify.
+Each line must end in `OK`. Download the checksums file from the release page over HTTPS. v2.5.0 is published with SHA-256 checksums and a CycloneDX SBOM; it has no cosign signatures, so there are no `.sig` files to verify.
 
 ### Build from Source
 
@@ -931,21 +931,31 @@ vledger verify-audit-package --file entry-786295-proof.json
 
 ### `vledger checkpoint`
 
-Sign a checkpoint of the ledger, or check the ledger against one. A checkpoint records the newest entry's sequence and chain hash, signed with the database key (`keys/db_signing_key.hex`). Each chain hash commits to every earlier entry, so a checkpoint kept **outside this system** (with the auditor, in a ticket, in email) lets anyone later confirm that the ledger only appended entries since, and that nothing before it was rewritten. Both commands open the data directory, so run them with the server stopped; with the server running, use the `create_checkpoint` and `verify_checkpoint` MCP tools.
+Sign a checkpoint of the ledger, or check the ledger against one. A checkpoint records the newest entry's sequence and chain hash, signed with the database key (`keys/db_signing_key.hex`). Each chain hash commits to every earlier entry, so a checkpoint kept **outside this system** (with the auditor, in a ticket, in an object-lock bucket) lets anyone later confirm that the ledger only appended entries since, and that nothing before it was rewritten.
+
+When `vledger start` holds this data directory (it is then reached on `127.0.0.1:5433`), or when `--server` is given, both commands ask the server to do the work, logged in as an **unrestricted admin or auditor**, so no downtime is needed. Otherwise they open the data directory directly. Either way the server also keeps a copy in `<data_dir>/checkpoints/checkpoint-<sequence>.json`, which agents use through `stored_checkpoint`. For a daily, shipped checkpoint, install the systemd timer: [deploy/systemd/README.md](deploy/systemd/README.md#daily-signed-checkpoints).
 
 ```bash
 vledger --data-dir /var/lib/vledger/data checkpoint create --output checkpoint-2026-12-31.json
 
-# Later, against the trusted public key recorded when the checkpoint was made
+# Later, against your off-system copy and the public key recorded at init
 vledger --data-dir /var/lib/vledger/data checkpoint verify \
   --file checkpoint-2026-12-31.json --trusted-pubkey <hex>
+
+# Quick consistency check against the server's own latest copy (not an anchor)
+vledger --data-dir /var/lib/vledger/data checkpoint verify --stored latest
 ```
 
 | Flag | Default | Description |
 |---|---|---|
 | `create --output <PATH>` | `vledger-checkpoint-<sequence>.json` | Where to write the checkpoint |
-| `verify --file <PATH>` | — | **Required.** Checkpoint file |
+| `verify --file <PATH>` | — | Checkpoint file, normally the off-system copy |
+| `verify --stored <latest\|SEQ>` | — | Use the server's stored copy instead. Shows consistency only: someone who can rewrite the ledger and holds the key can rewrite it too |
 | `verify --trusted-pubkey <HEX>` | — | Public key you trust to have signed it. Without it, the signature only proves the file was not edited |
+| `--server <HOST:PORT>` | `127.0.0.1:5433` when the data directory is in use | Running server to use |
+| `--username <NAME>` | `VLEDGER_CLI_USER` or prompt | Unrestricted admin or auditor (server mode only) |
+| `--password-file <PATH>` | `VLEDGER_CLI_PASSWORD` or prompt | Password file for unattended runs (server mode only) |
+| `--ca-cert <PEM>` | — | CA certificate for a non-loopback `--server` |
 
 `verify` exits non-zero when the signature is invalid, the signer is not the trusted key, the ledger has a different chain hash at the checkpoint's sequence, or the history up to it does not verify. The signed bytes are `"vledger-checkpoint-v1" ‖ sequence (u64 LE) ‖ chain_hash (32 bytes) ‖ len(created_at) (u32 LE) ‖ created_at (RFC 3339)`, so an auditor can check the Ed25519 signature with any library.
 
@@ -1299,7 +1309,7 @@ The value is cached from a background TLS reachability probe that never authenti
 
 ```bash
 curl http://127.0.0.1:3000/health
-# {"ok":true,"service":"vledger-mcp","version":"2.4.5","tools":24,...}
+# {"ok":true,"service":"vledger-mcp","version":"2.5.0","tools":24,...}
 ```
 
 ### Prometheus Metrics
@@ -1786,7 +1796,7 @@ You can confirm the MCP server is reachable and tools are loaded:
 ```bash
 # Health check — returns tool count and agent query usage
 curl http://127.0.0.1:3000/health
-# {"ok":true,"service":"vledger-mcp","version":"2.4.5","tools":24,
+# {"ok":true,"service":"vledger-mcp","version":"2.5.0","tools":24,
 #  "agent_queries_used":0,"agent_query_counter_verified":true,"agent_queries_limit":100,
 #  "agent_queries_remaining":100,"active_sessions":0,"session_timeout_secs":1800,
 #  "session_max_age_secs":7200}
@@ -1811,7 +1821,7 @@ If `tools` shows `24`, the server is healthy and all tools are registered.
 | `get_inclusion_proof` | Integrity | Merkle inclusion proof that an entry belongs to a sequence range, with the exact BLAKE3 leaf and node rules, verifiable offline against the `merkle_root` result |
 | `investigate_entry` | Integrity | Evidence engine: gathers and cross-checks everything about one entry and returns findings labelled VERIFIED / EXCEPTION / UNVERIFIED / INFORMATIONAL with their source |
 | `create_checkpoint` | Integrity | Signs a checkpoint (newest sequence and chain hash) to keep outside the system |
-| `verify_checkpoint` | Integrity | Checks that the ledger still extends a checkpoint |
+| `verify_checkpoint` | Integrity | Checks that the ledger still extends a checkpoint: one the user supplies, or one stored on the server (`stored_checkpoint`, default `latest`) |
 | `explain_balance` | Reasoning | Why is an account at its current balance? Totals from the full journal, the reconciliation result, and the most recent lines |
 | `reconcile_account` | Reasoning | Recomputes the balance from every journal entry with the same rules as `vledger reconcile`; reports `Status: VERIFIED` or `EXCEPTION` with the exact difference |
 | `find_policy_violations` | Reasoning | Large transactions, pending-too-long, missing refs, failures |
@@ -2232,6 +2242,13 @@ Run through this entire checklist before going to production:
 - [ ] Port 9090 (metrics) accessible only to monitoring infrastructure
 - [ ] Port 3000 (MCP) accessible only from 127.0.0.1 unless behind a TLS reverse proxy
 - [ ] Port 8088 (browser gateway) bound to 127.0.0.1, or behind GATEWAY_TLS_CERT/KEY and restricted to analyst networks
+
+**Tamper evidence (checkpoints):**
+- [ ] Record the signing public key from `vledger init` with your auditor, kept apart from the checkpoints
+- [ ] Install `vledger-checkpoint.timer` with a configured `/etc/vledger/ship-checkpoint` ([deploy/systemd/README.md](deploy/systemd/README.md#daily-signed-checkpoints)), or schedule `vledger checkpoint create` and copy each file off the machine
+- [ ] Ship to a destination the ledger's operators cannot rewrite (object-lock bucket, auditor inbox, another team's host)
+- [ ] `systemctl start vledger-checkpoint.service` succeeds and the file arrives at the destination
+- [ ] `vledger checkpoint verify --file <shipped copy> --trusted-pubkey <hex>` passes
 
 **License:**
 - [ ] Install the license with `vledger license install <license.json>` (or `vledger license sync`), not by copying the file
@@ -3093,7 +3110,7 @@ Expected response:
 {
   "ok": true,
   "service": "vledger-mcp",
-  "version": "2.4.5",
+  "version": "2.5.0",
   "tools": 24
 }
 ```

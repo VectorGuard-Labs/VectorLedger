@@ -31,6 +31,50 @@ sudo systemctl enable --now vledger-license-sync.timer
 The data directory must already exist and be writable by `vledger`. Initialize
 it with `vledger init` before starting the units.
 
+## Daily signed checkpoints
+
+`vledger-checkpoint.timer` signs a checkpoint every day through the running
+server and hands the file to `/etc/vledger/ship-checkpoint`, which copies it
+off this machine. A checkpoint kept only on the server proves nothing against
+someone who can rewrite the server; the shipped copies are the anchor.
+
+```bash
+# 1. An auditor account for the timer to log in as, and its password file.
+sudo -u vledger vledger --data-dir /opt/vledger/data user create \
+  --username checkpoint --role auditor
+sudo install -m 0600 -o vledger -g vledger /dev/null /etc/vledger/checkpoint-password
+sudoedit /etc/vledger/checkpoint-password   # the password you just set, one line
+
+# 2. Where checkpoints go. Edit it: it fails until a destination is chosen.
+sudo install -m 0755 -o root -g root deploy/systemd/ship-checkpoint.example \
+  /etc/vledger/ship-checkpoint
+sudoedit /etc/vledger/ship-checkpoint
+
+# 3. The service and timer.
+sudo install -m 0644 deploy/systemd/vledger-checkpoint.service /etc/systemd/system/
+sudo install -m 0644 deploy/systemd/vledger-checkpoint.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now vledger-checkpoint.timer
+
+# Run one now and check it shipped.
+sudo systemctl start vledger-checkpoint.service
+journalctl -u vledger-checkpoint -n 30
+```
+
+Record the signing public key (printed by `vledger init`, and in every
+checkpoint's `signing_pubkey`) with your auditor separately from the
+checkpoints. To check the ledger against a shipped copy later:
+
+```bash
+sudo -u vledger vledger --data-dir /opt/vledger/data checkpoint verify \
+  --file checkpoint-20270131T000412Z.json --trusted-pubkey <hex> \
+  --username checkpoint --password-file /etc/vledger/checkpoint-password
+```
+
+Local copies stay in `/var/lib/vledger-checkpoints` and in the data
+directory's `checkpoints/` folder; agents use the latter through
+`stored_checkpoint`.
+
 ## Optional browser investigation gateway
 
 The browser UI is not required for ledger operation. To run it, install the

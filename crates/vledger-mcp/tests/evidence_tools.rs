@@ -491,7 +491,6 @@ fn new_tools_are_advertised_with_required_fields() {
         ),
         ("run_compliance_check", vec!["standard"]),
         ("investigate_entry", vec!["sequence"]),
-        ("verify_checkpoint", vec!["checkpoint"]),
         ("get_approval_status", vec!["id"]),
         (
             "request_correction",
@@ -799,14 +798,14 @@ fn checkpoint_tools_refuse_operators_and_bad_input() {
         "{}",
         text(&refused)
     );
-    let missing = dispatch_tool(
+    let malformed = dispatch_tool(
         "verify_checkpoint",
-        &json!({}),
+        &json!({ "stored_checkpoint": true }),
         &ledger,
         &session(Role::Auditor),
         dir.path(),
     );
-    assert!(missing.is_err());
+    assert!(malformed.is_err());
     let garbage = dispatch_tool(
         "verify_checkpoint",
         &json!({ "checkpoint": "not json" }),
@@ -815,4 +814,48 @@ fn checkpoint_tools_refuse_operators_and_bad_input() {
         dir.path(),
     );
     assert!(garbage.is_err());
+}
+
+#[test]
+fn stored_checkpoints_need_no_copied_hashes() {
+    let (dir, ledger) = signed_ledger(3);
+    let none = call(&dir, &ledger, Role::Auditor, "verify_checkpoint", json!({}));
+    assert_eq!(none["isError"], true);
+    assert!(
+        text(&none).contains("No checkpoints are stored"),
+        "{}",
+        text(&none)
+    );
+
+    call(&dir, &ledger, Role::Auditor, "create_checkpoint", json!({}));
+    let latest = call(&dir, &ledger, Role::Auditor, "verify_checkpoint", json!({}));
+    let body = text(&latest);
+    assert_eq!(latest["isError"], false, "{body}");
+    assert!(body.contains("Source: stored on this server"), "{body}");
+
+    let by_number = text(&call(
+        &dir,
+        &ledger,
+        Role::Auditor,
+        "verify_checkpoint",
+        json!({ "stored_checkpoint": 3 }),
+    ));
+    assert!(by_number.starts_with("Status: VERIFIED"), "{by_number}");
+
+    let report = text(&call(
+        &dir,
+        &ledger,
+        Role::Auditor,
+        "investigate_entry",
+        json!({ "sequence": 2, "stored_checkpoint": "latest" }),
+    ));
+    assert!(
+        report.contains("| Consistency with stored checkpoint |"),
+        "{report}"
+    );
+    assert!(report.contains("### Unverified"), "{report}");
+    assert!(
+        report.contains("compare it with their off-system copy"),
+        "{report}"
+    );
 }

@@ -107,7 +107,113 @@ pub fn create_checkpoint(ledger: &LedgerStore, actor: &Actor) -> Result<Checkpoi
     )?;
     checkpoint.signing_pubkey = hex::encode(pubkey);
     checkpoint.signature = hex::encode(signature);
+    store_checkpoint(ledger, &checkpoint)?;
     Ok(checkpoint)
+}
+
+/// Directory under the data directory where signed checkpoints are kept.
+pub const CHECKPOINT_DIR: &str = "checkpoints";
+
+fn checkpoint_dir(ledger: &LedgerStore) -> Result<std::path::PathBuf> {
+    Ok(ledger
+        .data_dir()
+        .context("This ledger has no data directory, so it cannot store checkpoints.")?
+        .join(CHECKPOINT_DIR))
+}
+
+/// Keep a copy of `checkpoint` in `<data_dir>/checkpoints`. The first
+/// checkpoint at a sequence is kept; a later one at the same sequence
+/// certifies the same chain hash and is not written again.
+fn store_checkpoint(ledger: &LedgerStore, checkpoint: &Checkpoint) -> Result<()> {
+    let Ok(dir) = checkpoint_dir(ledger) else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(&dir).with_context(|| format!("Could not create {}", dir.display()))?;
+    let path = dir.join(format!("checkpoint-{}.json", checkpoint.sequence));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => {
+            use std::io::Write;
+            file.write_all(serde_json::to_string_pretty(checkpoint)?.as_bytes())
+                .with_context(|| format!("Could not write {}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("Could not create {}", path.display())),
+    }
+}
+
+/// Sequences of the checkpoints stored on this server, ascending.
+///
+/// # Errors
+/// Fails when the checkpoint directory cannot be read.
+pub fn stored_checkpoint_sequences(ledger: &LedgerStore) -> Result<Vec<u64>> {
+    let dir = checkpoint_dir(ledger)?;
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut sequences = Vec::new();
+    for item in
+        std::fs::read_dir(&dir).with_context(|| format!("Could not read {}", dir.display()))?
+    {
+        let name = item?.file_name();
+        let name = name.to_string_lossy();
+        if let Some(seq) = name
+            .strip_prefix("checkpoint-")
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .and_then(|digits| digits.parse::<u64>().ok())
+        {
+            sequences.push(seq);
+        }
+    }
+    sequences.sort_unstable();
+    Ok(sequences)
+}
+
+/// Load a stored checkpoint: `which` is `latest` or a sequence number.
+///
+/// # Errors
+/// Fails when no checkpoint is stored, `which` is neither `latest` nor a
+/// number, or the file is missing or malformed.
+pub fn load_stored_checkpoint(ledger: &LedgerStore, which: &str) -> Result<Checkpoint> {
+    let sequence = match which.trim() {
+        "latest" => *stored_checkpoint_sequences(ledger)?
+            .last()
+            .context("No checkpoints are stored on this server. Create one first.")?,
+        digits => digits.parse::<u64>().map_err(|_| {
+            anyhow::anyhow!(
+                "'stored_checkpoint' must be \"latest\" or a sequence number, got '{which}'"
+            )
+        })?,
+    };
+    let path = checkpoint_dir(ledger)?.join(format!("checkpoint-{sequence}.json"));
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("No checkpoint is stored for sequence {sequence}."))?;
+    serde_json::from_str(&raw)
+        .with_context(|| format!("{} is not a valid checkpoint", path.display()))
+}
+
+/// Check the ledger against a checkpoint stored on this server.
+///
+/// A stored copy shows the ledger is consistent with what this server
+/// signed earlier. It is not an external anchor: whoever can rewrite the
+/// ledger and holds the signing key can rewrite the stored copy too.
+///
+/// # Errors
+/// As for [`load_stored_checkpoint`] and [`verify_checkpoint`].
+pub fn verify_stored_checkpoint(
+    ledger: &LedgerStore,
+    actor: &Actor,
+    which: &str,
+    trusted_pubkey: Option<&str>,
+) -> Result<CheckpointVerification> {
+    require_evidence_access(actor, "verify_checkpoint")?;
+    let checkpoint = load_stored_checkpoint(ledger, which)?;
+    let mut result = verify_checkpoint(ledger, actor, &checkpoint, trusted_pubkey)?;
+    result.stored_on_server = true;
+    Ok(result)
 }
 
 /// The result of checking the live ledger against a checkpoint.
@@ -126,6 +232,9 @@ pub struct CheckpointVerification {
     pub history_chain: ChainCheck,
     /// Entries appended after the checkpoint.
     pub entries_since: u64,
+    /// The checkpoint came from this server's own store, not from the caller.
+    #[serde(default)]
+    pub stored_on_server: bool,
 }
 
 impl CheckpointVerification {
@@ -190,7 +299,32 @@ pub fn verify_checkpoint(
         chain_hash_matches,
         history_chain,
         entries_since: last.saturating_sub(checkpoint.sequence),
+        stored_on_server: false,
     })
+}
+
+/// Verify either a checkpoint the caller supplied or one stored on this
+/// server (`latest` when neither is given).
+///
+/// # Errors
+/// Fails when both are given, and as for [`verify_checkpoint`] and
+/// [`verify_stored_checkpoint`].
+pub fn verify_checkpoint_request(
+    ledger: &LedgerStore,
+    actor: &Actor,
+    checkpoint: Option<&Checkpoint>,
+    stored: Option<&str>,
+    trusted_pubkey: Option<&str>,
+) -> Result<CheckpointVerification> {
+    match (checkpoint, stored) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("Pass either 'checkpoint' or 'stored_checkpoint', not both.")
+        }
+        (Some(checkpoint), None) => verify_checkpoint(ledger, actor, checkpoint, trusted_pubkey),
+        (None, which) => {
+            verify_stored_checkpoint(ledger, actor, which.unwrap_or("latest"), trusted_pubkey)
+        }
+    }
 }
 
 fn chain_check(result: Result<usize, vledger_ledger::LedgerError>) -> ChainCheck {
@@ -258,6 +392,9 @@ pub struct InvestigationQuery {
     /// A checkpoint to check the ledger against.
     #[serde(default)]
     pub checkpoint: Option<Checkpoint>,
+    /// A checkpoint stored on this server: `latest` or a sequence number.
+    #[serde(default)]
+    pub stored_checkpoint: Option<String>,
     /// Hex public key the caller trusts for `checkpoint`.
     #[serde(default)]
     pub trusted_pubkey: Option<String>,
@@ -334,21 +471,27 @@ pub fn investigate_entry(
     check_accounts(ledger, &actor.scope, &entry, &mut report)?;
     check_proof(ledger, &actor.scope, &entry, query, &mut report);
     check_chain(ledger, query, &mut report.findings);
-    if let Some(checkpoint) = &query.checkpoint {
-        let verification =
-            verify_checkpoint(ledger, actor, checkpoint, query.trusted_pubkey.as_deref())?;
-        report.findings.push(checkpoint_finding(&verification));
-        report.checkpoint = Some(verification);
-    } else {
-        report.findings.push(finding(
+    let trusted = query.trusted_pubkey.as_deref();
+    let verification = match (&query.checkpoint, &query.stored_checkpoint) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("Pass either 'checkpoint' or 'stored_checkpoint', not both.")
+        }
+        (Some(checkpoint), None) => Some(verify_checkpoint(ledger, actor, checkpoint, trusted)?),
+        (None, Some(which)) => Some(verify_stored_checkpoint(ledger, actor, which, trusted)?),
+        (None, None) => None,
+    };
+    match &verification {
+        Some(v) => report.findings.extend(checkpoint_findings(v)),
+        None => report.findings.push(finding(
             FindingStatus::Unverified,
             "External anchor",
             "No checkpoint was supplied, so nothing outside this ledger confirms its history. \
              Compare against a checkpoint kept off-system to rule out a rewritten ledger."
                 .into(),
             "investigate_entry",
-        ));
+        )),
     }
+    report.checkpoint = verification;
     note_context(&entry, &mut report.findings);
     Ok(report)
 }
@@ -651,32 +794,74 @@ fn chain_finding(check: &str, result: &ChainCheck, source: &str) -> Finding {
     finding(status, check, result.detail.clone(), source)
 }
 
-fn checkpoint_finding(v: &CheckpointVerification) -> Finding {
-    let source = "investigation::verify_checkpoint";
-    let check = "External anchor (checkpoint)";
+/// Findings for a checkpoint check. A checkpoint the caller supplied is an
+/// external anchor; one from this server's own store only shows consistency,
+/// so the anchor stays unverified until a person compares it with their copy.
+fn checkpoint_findings(v: &CheckpointVerification) -> Vec<Finding> {
+    let source = if v.stored_on_server {
+        "investigation::verify_stored_checkpoint"
+    } else {
+        "investigation::verify_checkpoint"
+    };
     let cp = &v.checkpoint;
-    if v.extends_checkpoint() {
-        let signer = match (v.signer_is_trusted_key, v.signer_is_ledger_key) {
-            (Some(true), _) => "the trusted key you supplied",
-            (None, Some(true)) => "the ledger's current key (no independent key was supplied)",
-            _ => "a key that is not the ledger's current key",
-        };
-        return finding(
-            FindingStatus::Verified,
-            check,
+    if !v.extends_checkpoint() {
+        return vec![finding(
+            FindingStatus::Exception,
+            "Checkpoint",
             format!(
-                "The ledger still extends the checkpoint at #{} made {}: entry #{} has the \
-                 recorded chain hash and entries 1–{} verify. {} entries were appended since. \
-                 Signed by {signer}.",
+                "The ledger does not extend the checkpoint at #{}: {}. Escalate: history may \
+                 have been rewritten.",
                 cp.sequence,
-                cp.created_at.to_rfc3339(),
-                cp.sequence,
-                cp.sequence,
-                v.entries_since
+                checkpoint_problems(v).join("; ")
             ),
             source,
-        );
+        )];
     }
+    let signer = match (v.signer_is_trusted_key, v.signer_is_ledger_key) {
+        (Some(true), _) => "the trusted key you supplied",
+        (None, Some(true)) => "the ledger's current key (no independent key was supplied)",
+        _ => "a key that is not the ledger's current key",
+    };
+    let extends = format!(
+        "The ledger still extends the checkpoint at #{seq} made {at}: entry #{seq} has the \
+         recorded chain hash and entries 1–{seq} verify. {since} entries were appended since. \
+         Signed by {signer}.",
+        seq = cp.sequence,
+        at = cp.created_at.to_rfc3339(),
+        since = v.entries_since
+    );
+    if !v.stored_on_server {
+        return vec![finding(
+            FindingStatus::Verified,
+            "External anchor (checkpoint)",
+            extends,
+            source,
+        )];
+    }
+    vec![
+        finding(
+            FindingStatus::Verified,
+            "Consistency with stored checkpoint",
+            extends,
+            source,
+        ),
+        finding(
+            FindingStatus::Unverified,
+            "External anchor",
+            format!(
+                "The checkpoint came from this server's own store, which someone able to \
+                 rewrite the ledger could also rewrite. To anchor it, a person must compare \
+                 it with their off-system copy of checkpoint #{}: chain hash {} created {}.",
+                cp.sequence,
+                cp.chain_hash,
+                cp.created_at.to_rfc3339()
+            ),
+            source,
+        ),
+    ]
+}
+
+fn checkpoint_problems(v: &CheckpointVerification) -> Vec<&'static str> {
     let mut problems = Vec::new();
     if !v.signature_valid {
         problems.push("the checkpoint's signature is invalid (the file was edited)");
@@ -690,17 +875,7 @@ fn checkpoint_finding(v: &CheckpointVerification) -> Finding {
     if !v.history_chain.verified {
         problems.push("the history up to the checkpoint does not verify");
     }
-    finding(
-        FindingStatus::Exception,
-        check,
-        format!(
-            "The ledger does not extend the checkpoint at #{}: {}. Escalate: history may have \
-             been rewritten.",
-            cp.sequence,
-            problems.join("; ")
-        ),
-        source,
-    )
+    problems
 }
 
 fn note_context(entry: &JournalEntry, findings: &mut Vec<Finding>) {
@@ -860,7 +1035,7 @@ mod tests {
         assert!(result.signature_valid);
         assert!(!result.chain_hash_matches);
         assert!(!result.extends_checkpoint());
-        let finding = checkpoint_finding(&result);
+        let finding = &checkpoint_findings(&result)[0];
         assert_eq!(finding.status, FindingStatus::Exception);
         assert!(
             finding.detail.contains("different chain hash"),
@@ -887,6 +1062,7 @@ mod tests {
             proof_radius: DEFAULT_PROOF_RADIUS,
             verify_full_chain: true,
             checkpoint: None,
+            stored_checkpoint: None,
             trusted_pubkey: None,
         }
     }
@@ -982,5 +1158,62 @@ mod tests {
         assert!(independent_proof_check(&proof, &entry).is_err());
         let other = store.get_entry_by_sequence(3).unwrap();
         assert!(independent_proof_check(&proof, &other).is_err());
+    }
+
+    #[test]
+    fn checkpoints_are_stored_and_loaded_by_sequence_or_latest() {
+        let (dir, mut store) = ledger(2);
+        let auditor = actor(Role::Auditor, None);
+        let first = create_checkpoint(&store, &auditor).unwrap();
+        assert!(dir.path().join("checkpoints/checkpoint-2.json").exists());
+        let again = create_checkpoint(&store, &auditor).unwrap();
+        assert_ne!(first.created_at, again.created_at);
+        // The first checkpoint at a sequence is kept.
+        assert_eq!(load_stored_checkpoint(&store, "2").unwrap(), first);
+        let (cash, rev) = ids(&store);
+        post(&mut store, cash, rev, 10);
+        let later = create_checkpoint(&store, &auditor).unwrap();
+        assert_eq!(stored_checkpoint_sequences(&store).unwrap(), vec![2, 3]);
+        assert_eq!(load_stored_checkpoint(&store, "latest").unwrap(), later);
+        assert!(load_stored_checkpoint(&store, "7").is_err());
+        assert!(load_stored_checkpoint(&store, "newest").is_err());
+    }
+
+    #[test]
+    fn stored_checkpoint_shows_consistency_but_not_an_external_anchor() {
+        let (_dir, store) = ledger(3);
+        let auditor = actor(Role::Auditor, None);
+        create_checkpoint(&store, &auditor).unwrap();
+        let mut q = query(2);
+        q.verify_full_chain = false;
+        q.stored_checkpoint = Some("latest".into());
+        let report = investigate_entry(&store, &auditor, &q).unwrap();
+        assert_eq!(
+            status_of(&report, "Consistency with stored checkpoint"),
+            FindingStatus::Verified
+        );
+        assert_eq!(
+            status_of(&report, "External anchor"),
+            FindingStatus::Unverified
+        );
+        assert!(report
+            .checkpoint
+            .as_ref()
+            .is_some_and(|v| v.stored_on_server));
+        let both = InvestigationQuery {
+            checkpoint: Some(load_stored_checkpoint(&store, "3").unwrap()),
+            ..q
+        };
+        assert!(investigate_entry(&store, &auditor, &both).is_err());
+    }
+
+    #[test]
+    fn verify_request_defaults_to_the_latest_stored_checkpoint() {
+        let (_dir, store) = ledger(1);
+        let auditor = actor(Role::Auditor, None);
+        assert!(verify_checkpoint_request(&store, &auditor, None, None, None).is_err());
+        create_checkpoint(&store, &auditor).unwrap();
+        let result = verify_checkpoint_request(&store, &auditor, None, None, None).unwrap();
+        assert!(result.stored_on_server && result.extends_checkpoint());
     }
 }
