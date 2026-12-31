@@ -2384,6 +2384,47 @@ mod tests {
         (cash, revenue)
     }
 
+    fn add_accounts_with_overdraft_block(store: &mut LedgerStore) -> (AccountId, AccountId) {
+        let mut cash = Account::new("1001", "Cash USD", AccountType::Asset, "USD", "test");
+        cash.require_non_negative_balance = true;
+        let cash = store.create_account(cash).unwrap();
+        let revenue = store
+            .create_account(Account::new(
+                "4001",
+                "Revenue",
+                AccountType::Income,
+                "USD",
+                "test",
+            ))
+            .unwrap();
+        (cash, revenue)
+    }
+
+    /// New accounts allow overdrafts: an entry that takes an Asset account
+    /// below zero posts, and the negative balance is recorded.
+    #[test]
+    fn default_account_overdraft_posts_negative_balance() {
+        let (_dir, mut store) = open_tmp();
+        let (cash, revenue) = add_accounts(&mut store);
+
+        let fund = Amount::new(5000).unwrap();
+        let e = JournalEntryBuilder::new("Fund", "test")
+            .debit(cash, fund, "USD")
+            .credit(revenue, fund, "USD")
+            .build();
+        store.post_entry(e).unwrap();
+
+        let withdrawal = Amount::new(9000).unwrap();
+        let overdraw = JournalEntryBuilder::new("Overdraft", "test")
+            .credit(cash, withdrawal, "USD")
+            .debit(revenue, withdrawal, "USD")
+            .build();
+        store.post_entry(overdraw).unwrap();
+
+        assert_eq!(store.balance(&cash), -4000);
+        store.verify_chain_integrity().unwrap();
+    }
+
     #[test]
     fn post_balanced_entry_persists() {
         let (_dir, mut store) = open_tmp();
@@ -2611,7 +2652,7 @@ mod tests {
     #[test]
     fn aggregate_balance_check_rejects_multi_line_overdraw() {
         let (_dir, mut store) = open_tmp();
-        let (cash, revenue) = add_accounts(&mut store);
+        let (cash, revenue) = add_accounts_with_overdraft_block(&mut store);
 
         // Fund cash with $100
         let fund = Amount::new(10000).unwrap();
@@ -2657,7 +2698,7 @@ mod tests {
     #[test]
     fn single_line_overdraw_still_rejected() {
         let (_dir, mut store) = open_tmp();
-        let (cash, revenue) = add_accounts(&mut store);
+        let (cash, revenue) = add_accounts_with_overdraft_block(&mut store);
 
         let fund = Amount::new(5000).unwrap();
         let e = JournalEntryBuilder::new("Fund", "test")

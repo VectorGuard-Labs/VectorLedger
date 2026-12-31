@@ -68,7 +68,9 @@ pub struct Account {
     /// ISO 4217 or crypto currency code.
     pub currency_code: String,
     pub status: AccountStatus,
-    /// Whether this account requires non-negative balance.
+    /// Opt-in overdraft block for Asset/Expense accounts. Off by default so
+    /// overdrawn customer accounts keep posting; set to `true` only for
+    /// accounts that must never go negative.
     pub require_non_negative_balance: bool,
     /// Maximum absolute exposure (debit) allowed in a single entry.
     /// `None` = no limit.
@@ -103,7 +105,7 @@ impl Account {
             account_type,
             currency_code: currency_code.into().to_uppercase(),
             status: AccountStatus::Active,
-            require_non_negative_balance: true,
+            require_non_negative_balance: false,
             exposure_limit: None,
             require_four_eyes: false,
             parent_id: None,

@@ -2164,7 +2164,7 @@ One row per debit or credit line (always 2 rows per ledger entry).
 | currency     | text    | ISO 4217 |
 | status       | text    | 'Active' \| 'Closed' |
 | domain       | text    | |
-| balance      | integer | Running balance in minor units (may be negative for Liability/Equity/Income) |
+| balance      | integer | Running balance in minor units (may be negative for any account type; negative Asset = overdrawn) |
 
 ---
 
@@ -5472,7 +5472,6 @@ async fn cmd_seed(
     // ── Post entries ──────────────────────────────────────────────────────
     let start = std::time::Instant::now();
     let mut posted = 0u64;
-    let mut errors = 0u64;
 
     for i in 0..entry_count {
         // Pick a currency group that has ≥ 2 accounts, then pick two
@@ -5488,10 +5487,8 @@ async fn cmd_seed(
 
         // Random amount: $1.00 – $99,999.99 in cents (100 – 9_999_999)
         let amount_minor = rng.range(100, 9_999_999);
-        let amount = match vledger_ledger::Amount::new(amount_minor as i64) {
-            Some(a) => a,
-            None => continue,
-        };
+        let amount = vledger_ledger::Amount::new(amount_minor as i64)
+            .with_context(|| format!("Seed generated a zero amount for entry {}", i + 1))?;
 
         let desc_idx = rng.range(0, descriptions.len() as u64) as usize;
         let dom_idx = rng.range(0, domains.len() as u64) as usize;
@@ -5502,14 +5499,14 @@ async fn cmd_seed(
             .credit(credit_id, amount, currency.as_str())
             .build();
 
-        match ledger.post_entry(entry) {
-            Ok(_) => posted += 1,
-            Err(_) => {
-                errors += 1;
-                // Currency mismatch or non-negative balance violation —
-                // skip silently and continue seeding.
-            }
-        }
+        ledger.post_entry(entry).with_context(|| {
+            format!(
+                "Seed entry {} of {entry_count} was rejected after {posted} posted \
+                 (RNG seed {rng_seed}); no entries are skipped",
+                i + 1
+            )
+        })?;
+        posted += 1;
 
         if progress_interval > 0 && (i + 1) % progress_interval == 0 {
             let elapsed = start.elapsed().as_secs_f64();
@@ -5527,9 +5524,6 @@ async fn cmd_seed(
     println!();
     println!("── Seed Complete ─────────────────────────────────");
     println!("  Posted   : {posted}");
-    if errors > 0 {
-        println!("  Skipped  : {errors}  (currency mismatch / balance constraint)");
-    }
     println!("  Accounts : {}", account_ids.len());
     println!("  Elapsed  : {:.2}s", elapsed.as_secs_f64());
     println!("  TPS      : {tps:.0}");

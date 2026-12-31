@@ -598,6 +598,7 @@ mod tests {
         cash.require_four_eyes = true;
         cash.exposure_limit = Some(250_000);
         cash.legal_hold = true;
+        cash.require_non_negative_balance = true;
         let cash = store.create_account(cash).unwrap();
 
         let result = run_read(&store, "SELECT * FROM accounts WHERE code = 'CASH'");

@@ -403,7 +403,7 @@ VectorLedger enforces **16 financial invariants at the engine layer** — not by
 6. **Currency match** — each line must match the account's registered currency — `CurrencyMismatch`
 
 **Balance protection:**
-7. **Non-negative balance** — Asset and Expense accounts (configurable per account) — `InsufficientFunds`
+7. **Non-negative balance (opt-in)** — off by default, so overdrawn accounts keep posting and record a negative balance. Accounts with `require_non_negative_balance = true` (Asset and Expense only) reject entries that would take them below zero — `InsufficientFunds`
 8. **Exposure limits** — aggregate debit in one entry cannot exceed the account's configured limit — `ExposureLimitExceeded`
 
 **Legal and compliance controls:**

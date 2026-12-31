@@ -464,13 +464,15 @@ mod tests {
     }
 
     // ══════════════════════════════════════════════════════════════════════
-    // INV-10: Asset/expense accounts never go negative
+    // INV-10: Asset/expense accounts with the overdraft block never go negative
     // ══════════════════════════════════════════════════════════════════════
 
     #[test]
     fn inv10_asset_account_overdraw_rejected() {
         let (_dir, mut store) = setup();
-        let cash = mk_account(&mut store, "CASH", AccountType::Asset);
+        let mut blocked = Account::new("CASH", "CASH", AccountType::Asset, "USD", "test");
+        blocked.require_non_negative_balance = true;
+        let cash = store.create_account(blocked).unwrap();
         let rev = mk_account(&mut store, "REV", AccountType::Income);
 
         // Deposit $100
@@ -495,7 +497,9 @@ mod tests {
     #[test]
     fn inv10b_exactly_zero_balance_allowed() {
         let (_dir, mut store) = setup();
-        let cash = mk_account(&mut store, "CASH", AccountType::Asset);
+        let mut blocked = Account::new("CASH", "CASH", AccountType::Asset, "USD", "test");
+        blocked.require_non_negative_balance = true;
+        let cash = store.create_account(blocked).unwrap();
         let rev = mk_account(&mut store, "REV", AccountType::Income);
 
         post(&mut store, cash, rev, 5_000);
